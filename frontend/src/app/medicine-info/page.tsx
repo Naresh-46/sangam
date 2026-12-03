@@ -157,7 +157,9 @@ export default function MedicineInformationPage() {
                 <div className="hc-card">
                   <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: "0.5rem" }}>
                     <h2 style={{ margin: 0, fontSize: "1.45rem" }}>{info.title}</h2>
-                    <span className="hc-source-badge">Educational Source: Wikipedia &amp; Wikidata</span>
+                    <span className="hc-source-badge">
+                      Educational reference: {info.sources.map((source) => source.name).join(", ")}
+                    </span>
                   </div>
                   <h3 className="hc-card-title" style={{ marginTop: "1rem" }}>What is this medicine?</h3>
                   <p style={{ margin: 0, lineHeight: 1.65, color: "#334155", fontSize: "0.95rem" }}>
