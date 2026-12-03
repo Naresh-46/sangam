@@ -4,11 +4,14 @@ import helmet from '@fastify/helmet';
 import jwt from '@fastify/jwt';
 import rateLimit from '@fastify/rate-limit';
 import { Prisma, PrismaClient, RecallSeverity, type AuditEvent, type Organization, type User } from '@prisma/client';
-import { randomBytes, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
 import { z, ZodError } from 'zod';
 import { env } from './env.js';
-import { hashAuditEvent, submitAuditEvent, verifyAuditHash } from './blockchain.js';
+import { hashAuditEvent, submitAuditEvent, submitFabricTransaction, verifyAuditHash } from './blockchain.js';
+import { evaluateFabricTransaction, fabricEnabled } from './fabric.js';
+import { fabricTimestamp, mirrorFabricBatch, newRegistrationId, reconcileFabricMirrors, registrationPayloadHash } from './reconciliation.js';
+import { registerPublicMedicineRoutes } from './publicMedicineRoutes.js';
 
 const prisma = new PrismaClient();
 const trustedProxies = env.TRUSTED_PROXIES.split(',').map(value => value.trim()).filter(Boolean);
@@ -41,9 +44,20 @@ const organizationSubRoles = ['ORG_ADMIN', 'OPERATOR', 'VIEWER'] as const;
 const memberSubRoles = ['OPERATOR', 'VIEWER'] as const;
 const parse = <T extends z.ZodTypeAny>(schema: T, value: unknown): z.infer<T> => schema.parse(value);
 const error = (statusCode: number, message: string) => Object.assign(new Error(message), { statusCode });
+function loginRateLimitKey(request: FastifyRequest) {
+  const body = request.body;
+  const email = typeof body === 'object' && body !== null && !Array.isArray(body)
+    && 'email' in body && typeof body.email === 'string'
+    ? body.email.trim().toLowerCase()
+    : '';
+  return createHash('sha256').update(request.ip).update('\0').update(email).digest('hex');
+}
 type MedicineInfo = { title: string; extract: string | null; url: string | null };
 const medicineInfoCache = new Map<string, { data: MedicineInfo; timestamp: number }>();
 const medicineInfoCacheTtl = 60 * 60 * 1000;
+function fabricIdentityForOrganization(org: Organization) {
+  return org.kind === 'MANUFACTURER' ? 'Org1' : 'Org2';
+}
 function custodyCompleteness(confirmedTransfers: number, pendingTransfers: number) {
   return Math.round(((confirmedTransfers + 1) / (confirmedTransfers + pendingTransfers + 1)) * 100);
 }
@@ -93,8 +107,8 @@ function requireOrganizationAdmin(user: User) {
   }
 }
 async function audit(tx: Prisma.TransactionClient, batchId: string, actorUserId: string | null,
-                     eventType: string, details: string) {
-  const event = await tx.auditEvent.create({ data: { batchId, actorUserId, eventType, details } });
+                     eventType: string, details: string, eventId = randomUUID(), eventAt = new Date()) {
+  const event = await tx.auditEvent.create({ data: { id: eventId, batchId, actorUserId, eventType, details, createdAt: eventAt } });
   const eventHash = hashAuditEvent(event);
   return tx.auditEvent.update({ where: { id: event.id }, data: { eventHash } });
 }
@@ -114,6 +128,113 @@ app.setErrorHandler((err, _request, reply) => {
 });
 
 app.get('/health', async () => ({ status: 'ok' }));
+
+await registerPublicMedicineRoutes(app, prisma);
+
+app.post('/reports', {
+  config: { rateLimit: { max: 5, timeWindow: '15 minutes' } },
+}, async (request, reply) => {
+  const body = parse(z.object({
+    category: z.enum(['SUSPECTED_COUNTERFEIT', 'PACKAGING_TAMPERING', 'BATCH_MISMATCH', 'RECALL_CONCERN', 'OTHER']),
+    batchIdentifier: z.string().trim().max(128).optional(),
+    description: z.string().trim().min(20).max(4000),
+  }), request.body);
+  const report = await prisma.safetyReport.create({
+    data: {
+      category: body.category,
+      batchIdentifier: body.batchIdentifier || null,
+      description: body.description,
+    },
+    select: { id: true, status: true, createdAt: true },
+  });
+  return reply.code(201).send(report);
+});
+
+app.get('/regulator/reports', { preHandler: [app.authenticate] }, async request => {
+  await requireRegulator(request);
+  const query = parse(z.object({
+    status: z.enum(['OPEN', 'UNDER_REVIEW', 'REFERRED', 'CLOSED']).optional(),
+    limit: z.coerce.number().int().min(1).max(100).default(50),
+  }), request.query);
+  return prisma.safetyReport.findMany({
+    where: query.status ? { status: query.status } : undefined,
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    take: query.limit,
+    select: {
+      id: true,
+      category: true,
+      batchIdentifier: true,
+      description: true,
+      status: true,
+      reviewerNotes: true,
+      reviewedAt: true,
+      createdAt: true,
+      reviewer: { select: { email: true } },
+      reviews: {
+        orderBy: { reviewedAt: 'asc' },
+        select: {
+          status: true,
+          notes: true,
+          reviewedAt: true,
+          reviewer: { select: { email: true } },
+        },
+      },
+    },
+  });
+});
+
+app.patch('/regulator/reports/:reportId', { preHandler: [app.authenticate] }, async request => {
+  const reviewer = await requireRegulator(request);
+  const { reportId } = parse(z.object({ reportId: idSchema }), request.params);
+  const body = parse(z.object({
+    status: z.enum(['OPEN', 'UNDER_REVIEW', 'REFERRED', 'CLOSED']),
+    reviewerNotes: z.string().trim().min(10).max(2000),
+  }), request.body);
+  const allowedTransitions: Record<string, string[]> = {
+    OPEN: ['UNDER_REVIEW'],
+    UNDER_REVIEW: ['REFERRED', 'CLOSED'],
+    REFERRED: ['UNDER_REVIEW', 'CLOSED'],
+    CLOSED: [],
+  };
+  return prisma.$transaction(async tx => {
+    const existing = await tx.safetyReport.findUnique({
+      where: { id: reportId },
+      select: { id: true, status: true },
+    });
+    if (!existing) throw error(404, 'Safety report not found');
+    if (existing.status !== body.status && !allowedTransitions[existing.status].includes(body.status)) {
+      throw error(409, `Cannot transition safety report from ${existing.status} to ${body.status}`);
+    }
+    const update = await tx.safetyReport.updateMany({
+      where: { id: reportId, status: existing.status },
+      data: {
+        status: body.status,
+        reviewerNotes: body.reviewerNotes,
+        reviewerUserId: reviewer.id,
+        reviewedAt: new Date(),
+      },
+    });
+    if (update.count !== 1) throw error(409, 'Safety report changed during review; reload and try again');
+    await tx.safetyReportReview.create({
+      data: {
+        safetyReportId: reportId,
+        reviewerUserId: reviewer.id,
+        status: body.status,
+        notes: body.reviewerNotes,
+      },
+    });
+    return tx.safetyReport.findUniqueOrThrow({
+      where: { id: reportId },
+      select: {
+        id: true,
+        status: true,
+        reviewerNotes: true,
+        reviewedAt: true,
+        reviewer: { select: { email: true } },
+      },
+    });
+  });
+});
 
 app.post('/auth/bootstrap', { config: { rateLimit: { max: 3, timeWindow: '1 hour' } } }, async (request, reply) => {
   const body = parse(z.object({ email: emailSchema, password: strongPassword, bootstrapToken: z.string().min(1) }), request.body);
@@ -136,7 +257,9 @@ app.post('/auth/bootstrap', { config: { rateLimit: { max: 3, timeWindow: '1 hour
   return reply.code(201).send({ id: user.id, email: user.email, role: user.role });
 });
 
-app.post('/auth/login', { config: { rateLimit: { max: 5, timeWindow: '15 minutes' } } }, async (request) => {
+app.post('/auth/login', {
+  config: { rateLimit: { max: 10, timeWindow: '15 minutes', hook: 'preHandler', keyGenerator: loginRateLimitKey } },
+}, async (request) => {
   const body = parse(z.object({ email: emailSchema, password: z.string().min(1).max(128) }), request.body);
   const user = await prisma.user.findUnique({ where: { email: body.email.toLowerCase() } });
   const passwordIsValid = await passwordMatches(body.password, user?.passwordHash ?? dummyPasswordHash);
@@ -147,6 +270,9 @@ app.post('/auth/login', { config: { rateLimit: { max: 5, timeWindow: '15 minutes
 });
 
 app.post('/auth/google/callback', { config: { rateLimit: { max: 10, timeWindow: '15 minutes' } } }, async (request, reply) => {
+  if (env.GOOGLE_AUTH_ENABLED !== 'true') {
+    throw error(503, 'Google sign-in is temporarily unavailable');
+  }
   if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) {
     throw error(503, 'Google sign-in is not configured');
   }
@@ -252,6 +378,23 @@ app.post('/organizations', { preHandler: [app.authenticate] }, async (request, r
       name: body.name, kind: body.kind, licenseNumber: body.licenseNumber,
       users: { create: { email: body.adminEmail.toLowerCase(), passwordHash: await passwordHash(body.adminPassword), role: 'ORGANIZATION', subRole: 'ORG_ADMIN' } },
     }, include: { users: { select: { id: true, email: true } } } });
+    if (fabricEnabled()) {
+      await submitFabricTransaction(
+        'registerOrganization',
+        'REGULATOR',
+        JSON.stringify({
+          organizationId: organization.id,
+          name: organization.name,
+          kind: organization.kind,
+          ledgerMspId: organization.kind === 'MANUFACTURER' ? 'Org1MSP' : 'Org2MSP',
+        }),
+      );
+      await submitFabricTransaction(
+        'approveOrganization',
+        'REGULATOR',
+        organization.id,
+      );
+    }
     return reply.code(201).send({ id: organization.id, name: organization.name, kind: organization.kind,
       approved: organization.approved, account: organization.users[0] });
   } catch (err) {
@@ -265,6 +408,13 @@ app.post('/organizations/:organizationId/approve', { preHandler: [app.authentica
   const { organizationId } = parse(z.object({ organizationId: idSchema }), request.params);
   const updated = await prisma.organization.update({ where: { id: organizationId }, data: { approved: true } }).catch(() => null);
   if (!updated) throw error(404, 'Organization not found');
+  if (fabricEnabled()) {
+    await submitFabricTransaction(
+      'approveOrganization',
+      'REGULATOR',
+      organizationId,
+    );
+  }
   return { id: updated.id, approved: updated.approved };
 });
 
@@ -519,20 +669,304 @@ app.post('/batches', { preHandler: [app.authenticate] }, async (request, reply) 
     genericName: z.string().trim().max(160).optional(),
     documentSha256: z.string().regex(/^[a-f\d]{64}$/i).optional() }), request.body);
   if (body.expiryDate < new Date(new Date().toISOString().slice(0, 10))) throw error(422, 'Expiry date must be today or later');
+  const payload = {
+    medicineName: body.medicineName,
+    strength: body.strength,
+    batchNumber: body.batchNumber,
+    expiryDate: body.expiryDate.toISOString().slice(0, 10),
+    quantity: body.quantity,
+    commonUse: body.commonUse ?? null,
+    genericName: body.genericName ?? null,
+    documentSha256: body.documentSha256 ?? null,
+  };
+  const requestHash = registrationPayloadHash(payload);
+  const suppliedKey = request.headers['idempotency-key'];
+  if (Array.isArray(suppliedKey)) throw error(400, 'Provide one Idempotency-Key value');
+  const idempotencyKey = suppliedKey?.trim() || `batch:${body.batchNumber.toLocaleLowerCase()}`;
+  if (idempotencyKey.length > 128) throw error(400, 'Idempotency-Key cannot exceed 128 characters');
+  const registrationKey = body.batchNumber.toLowerCase();
+
+  let operation = await prisma.batchRegistrationOperation.findUnique({
+    where: { organizationId_idempotencyKey: { organizationId: org.id, idempotencyKey } },
+  });
+  if (operation && operation.requestHash !== requestHash) {
+    throw error(409, 'Idempotency-Key was already used with a different batch registration');
+  }
+  if (!operation) {
+    try {
+      operation = await prisma.batchRegistrationOperation.create({
+        data: {
+          organizationId: org.id,
+          idempotencyKey,
+          registrationKey,
+          requestHash,
+          batchId: newRegistrationId(),
+          status: 'PREPARED',
+        },
+      });
+    } catch (cause) {
+      if (!(cause instanceof Prisma.PrismaClientKnownRequestError) || cause.code !== 'P2002') throw cause;
+      operation = await prisma.batchRegistrationOperation.findUnique({
+        where: { organizationId_idempotencyKey: { organizationId: org.id, idempotencyKey } },
+      }) ?? await prisma.batchRegistrationOperation.findUnique({
+        where: { organizationId_registrationKey: { organizationId: org.id, registrationKey } },
+      });
+      if (!operation) throw cause;
+      if (operation.requestHash !== requestHash) {
+        throw error(409, operation.idempotencyKey === idempotencyKey
+          ? 'Idempotency-Key was already used with a different batch registration'
+          : 'Batch number is already reserved for different registration data');
+      }
+    }
+  }
+
+  const fabricBatchMatches = (candidate: {
+    manufacturerId: string; medicineName: string; strength: string; batchNumber: string;
+    expiryDate: string; quantity: number; commonUse?: string | null;
+    genericName?: string | null; documentSha256?: string | null;
+  }) => candidate.manufacturerId === org.id &&
+    candidate.medicineName === payload.medicineName &&
+    candidate.strength === payload.strength &&
+    candidate.batchNumber === payload.batchNumber &&
+    candidate.expiryDate === payload.expiryDate &&
+    candidate.quantity === payload.quantity &&
+    (candidate.commonUse ?? null) === payload.commonUse &&
+    (candidate.genericName ?? null) === payload.genericName &&
+    (candidate.documentSha256 ?? null) === payload.documentSha256;
+
+  const findLedgerBatchById = async (batchId: string) => {
+    try {
+      return await evaluateFabricTransaction('getBatch', fabricIdentityForOrganization(org), batchId) as {
+        batchId: string; medicineName: string; strength: string; batchNumber: string;
+        expiryDate: string; quantity: number; commonUse?: string | null;
+        genericName?: string | null; documentSha256?: string | null;
+        manufacturerId: string; currentHolderId: string;
+      };
+    } catch (cause) {
+      if (cause instanceof Error && cause.message.includes('Batch not found')) return null;
+      throw cause;
+    }
+  };
+
+  const findLedgerBatchByNumber = async () => {
+    const candidates = await evaluateFabricTransaction(
+      'getBatchByNumber',
+      fabricIdentityForOrganization(org),
+      payload.batchNumber,
+    ) as Array<{
+      batchId: string; medicineName: string; strength: string; batchNumber: string;
+      expiryDate: string; quantity: number; commonUse?: string | null;
+      genericName?: string | null; documentSha256?: string | null;
+      manufacturerId: string; currentHolderId: string;
+    }>;
+    return candidates.find(candidate => candidate.manufacturerId === org.id) ?? null;
+  };
+  const registeredLedgerTransactionId = async (batchId: string) => {
+    const history = await evaluateFabricTransaction(
+      'getBatchHistory',
+      fabricIdentityForOrganization(org),
+      batchId,
+    ) as Array<{ eventType: string; ledgerTxId?: string }>;
+    return history.find(event => event.eventType === 'REGISTERED')?.ledgerTxId;
+  };
+
+  const saveCommittedMirror = async (
+    ledgerBatch: NonNullable<Awaited<ReturnType<typeof findLedgerBatchById>>>,
+    transactionId?: string,
+    blockNumber?: string,
+  ) => {
+    let synchronizationPending = false;
+    try {
+      await prisma.batchRegistrationOperation.update({
+        where: { id: operation.id },
+        data: {
+          batchId: ledgerBatch.batchId,
+          status: 'COMMITTED',
+          ...(transactionId ?? operation.transactionId
+            ? { transactionId: transactionId ?? operation.transactionId }
+            : {}),
+          ...(blockNumber ? { blockNumber: BigInt(blockNumber) } : {}),
+        },
+      });
+    } catch (cause) {
+      synchronizationPending = true;
+      request.log.warn({ cause, batchId: ledgerBatch.batchId }, 'Fabric registration committed but operation mirror update is pending');
+    }
+    try {
+      await mirrorFabricBatch(prisma, ledgerBatch, transactionId);
+    } catch (cause) {
+      synchronizationPending = true;
+      request.log.warn({ cause, batchId: ledgerBatch.batchId }, 'Fabric registration committed but batch mirror update is pending');
+    }
+    return synchronizationPending;
+  };
+
+  if (fabricEnabled()) {
+    let ledgerBatch = await findLedgerBatchById(operation.batchId);
+    if (ledgerBatch && !fabricBatchMatches(ledgerBatch)) {
+      throw error(409, 'Idempotent batch ID conflicts with an existing Fabric registration');
+    }
+    if (!ledgerBatch) {
+      ledgerBatch = await findLedgerBatchByNumber();
+      if (ledgerBatch && !fabricBatchMatches(ledgerBatch)) {
+        throw error(409, 'Batch number is already registered with different batch data');
+      }
+    }
+    if (ledgerBatch) {
+      const transactionId = operation.transactionId ?? await registeredLedgerTransactionId(ledgerBatch.batchId);
+      const synchronizationPending = await saveCommittedMirror(
+        ledgerBatch,
+        transactionId,
+        operation.blockNumber?.toString(),
+      );
+      return reply.code(200).send({
+        id: ledgerBatch.batchId,
+        medicineName: ledgerBatch.medicineName,
+        batchNumber: ledgerBatch.batchNumber,
+        expiryDate: ledgerBatch.expiryDate,
+        quantity: ledgerBatch.quantity,
+        commonUse: ledgerBatch.commonUse ?? null,
+        genericName: ledgerBatch.genericName ?? null,
+        duplicate: true,
+        transaction: {
+          ...(transactionId ? { transactionId } : {}),
+          ...(operation.blockNumber ? { blockNumber: operation.blockNumber.toString() } : {}),
+          status: synchronizationPending ? 'Synchronization pending' : 'Committed',
+        },
+      });
+    }
+
+    let fabricResult: Awaited<ReturnType<typeof submitFabricTransaction>>;
+    try {
+      fabricResult = await submitFabricTransaction(
+        'registerBatch',
+        fabricIdentityForOrganization(org),
+        operation.batchId,
+        JSON.stringify(payload),
+      );
+    } catch (cause) {
+      try {
+        ledgerBatch = await findLedgerBatchById(operation.batchId) ?? await findLedgerBatchByNumber();
+      } catch {
+        throw cause;
+      }
+      if (!ledgerBatch) throw cause;
+      if (!fabricBatchMatches(ledgerBatch)) {
+        throw error(409, 'Batch number is already registered with different batch data');
+      }
+      const transactionId = operation.transactionId ?? await registeredLedgerTransactionId(ledgerBatch.batchId);
+      const synchronizationPending = await saveCommittedMirror(ledgerBatch, transactionId);
+      return reply.code(200).send({
+        id: ledgerBatch.batchId,
+        medicineName: ledgerBatch.medicineName,
+        batchNumber: ledgerBatch.batchNumber,
+        expiryDate: ledgerBatch.expiryDate,
+        quantity: ledgerBatch.quantity,
+        duplicate: true,
+        transaction: {
+          status: synchronizationPending ? 'Synchronization pending' : 'Committed',
+          ...(transactionId ? { transactionId } : {}),
+        },
+      });
+    }
+
+    ledgerBatch = await findLedgerBatchById(operation.batchId);
+    if (!ledgerBatch || !fabricBatchMatches(ledgerBatch)) {
+      throw Object.assign(new Error('Fabric commit succeeded but the registered batch could not be verified by read-back'), { statusCode: 503 });
+    }
+    const synchronizationPending = await saveCommittedMirror(
+      ledgerBatch,
+      fabricResult.transactionId,
+      fabricResult.blockNumber,
+    );
+    return reply.code(201).send({
+      id: ledgerBatch.batchId,
+      medicineName: ledgerBatch.medicineName,
+      batchNumber: ledgerBatch.batchNumber,
+      expiryDate: ledgerBatch.expiryDate,
+      quantity: ledgerBatch.quantity,
+      commonUse: ledgerBatch.commonUse ?? null,
+      genericName: ledgerBatch.genericName ?? null,
+      duplicate: false,
+      transaction: {
+        transactionId: fabricResult.transactionId,
+        blockNumber: fabricResult.blockNumber,
+        status: synchronizationPending ? 'Synchronization pending' : 'Committed',
+      },
+    });
+  }
+
+  const existingBatch = await prisma.batch.findFirst({
+    where: { manufacturerId: org.id, batchNumber: payload.batchNumber },
+  });
+  if (existingBatch) {
+    const matches = existingBatch.medicineName === payload.medicineName &&
+      existingBatch.strength === payload.strength &&
+      existingBatch.expiryDate.toISOString().slice(0, 10) === payload.expiryDate &&
+      existingBatch.quantity === payload.quantity &&
+      existingBatch.commonUse === payload.commonUse &&
+      existingBatch.genericName === payload.genericName &&
+      existingBatch.documentSha256 === payload.documentSha256;
+    if (!matches) throw error(409, 'Batch number is already registered with different batch data');
+    return reply.code(200).send({ id: existingBatch.id, duplicate: true, transaction: { status: 'Submitted' } });
+  }
   const created = await prisma.$transaction(async tx => {
-    const created = await tx.batch.create({ data: { ...body, manufacturerId: org.id, currentHolderId: org.id } });
-    const auditEvent = await audit(tx, created.id, user.id, 'REGISTERED', `Registered by ${org.name}`);
-    return { batch: created, auditEvent };
+    const batch = await tx.batch.create({ data: {
+      id: operation.batchId,
+      ...body,
+      manufacturerId: org.id,
+      currentHolderId: org.id,
+    } });
+    const auditEvent = await audit(tx, batch.id, user.id, 'REGISTERED', `Registered by ${org.name}`);
+    return { batch, auditEvent };
+  });
+  await prisma.batchRegistrationOperation.update({
+    where: { id: operation.id },
+    data: { status: 'COMMITTED' },
   });
   anchorAuditEvent(created.auditEvent);
-  const batch = created.batch;
-  return reply.code(201).send({ id: batch.id, medicineName: batch.medicineName, batchNumber: batch.batchNumber,
-    expiryDate: batch.expiryDate.toISOString().slice(0, 10), quantity: batch.quantity,
-    commonUse: batch.commonUse, genericName: batch.genericName });
+  return reply.code(201).send({ id: created.batch.id, medicineName: created.batch.medicineName,
+    batchNumber: created.batch.batchNumber, expiryDate: created.batch.expiryDate.toISOString().slice(0, 10),
+    quantity: created.batch.quantity, commonUse: created.batch.commonUse, genericName: created.batch.genericName,
+    duplicate: false, transaction: { status: 'Submitted' } });
 });
 
 app.get('/batches', { preHandler: [app.authenticate] }, async (request) => {
   const { org } = await loadOrganization(request);
+  if (fabricEnabled()) {
+    const rows = await evaluateFabricTransaction(
+      'getBatchesByHolder',
+      fabricIdentityForOrganization(org),
+      org.id,
+    ) as Array<{ batchId: string; medicineName: string; batchNumber: string; expiryDate: string; quantity: number; manufacturerId: string }>;
+    return Promise.all(rows.map(async b => {
+      const manufacturer = await prisma.organization.findUnique({ where: { id: b.manufacturerId }, select: { name: true } });
+      const transfers = await evaluateFabricTransaction(
+        'getTransfersByBatch',
+        fabricIdentityForOrganization(org),
+        b.batchId,
+      ) as Array<{ status: string }>;
+      let recalled = false;
+      try {
+        await evaluateFabricTransaction('getRecall', fabricIdentityForOrganization(org), b.batchId);
+        recalled = true;
+      } catch {}
+      return {
+        id: b.batchId,
+        medicineName: b.medicineName,
+        batchNumber: b.batchNumber,
+        expiryDate: b.expiryDate,
+        manufacturer: manufacturer?.name ?? 'Recorded organization',
+        quantity: b.quantity,
+        recalled,
+        custodyCompleteness: custodyCompleteness(
+          transfers.filter(t => t.status === 'CONFIRMED').length,
+          transfers.filter(t => t.status === 'PENDING').length,
+        ),
+        pendingTransfers: transfers.filter(t => t.status === 'PENDING').length,
+      };
+    }));
+  }
   const rows = await prisma.batch.findMany({ where: { currentHolderId: org.id }, orderBy: { createdAt: 'desc' },
     include: {
       manufacturer: { select: { name: true } },
@@ -554,6 +988,63 @@ app.get('/batches/:batchId', { preHandler: [app.authenticate] }, async request =
     throw error(403, 'Regulator or organization account required');
   }
   const { batchId } = parse(z.object({ batchId: idSchema }), request.params);
+  if (fabricEnabled()) {
+    let identityName = 'REGULATOR';
+    if (user.role === 'ORGANIZATION') {
+      const { org } = await loadOrganization(request);
+      identityName = fabricIdentityForOrganization(org);
+    }
+    let batch: {
+      batchId: string; medicineName: string; batchNumber: string; expiryDate: string;
+      manufacturerId: string; currentHolderId: string;
+    };
+    try {
+      batch = await evaluateFabricTransaction(
+        'getBatch',
+        identityName,
+        batchId,
+      );
+    } catch (err) {
+      throw err instanceof Error && err.message.includes('Batch not found') ? error(404, 'Batch not found') : err;
+    }
+    if (user.role === 'ORGANIZATION') {
+      const { org } = await loadOrganization(request);
+      if (batch.manufacturerId !== org.id && batch.currentHolderId !== org.id) {
+        const transfers = await evaluateFabricTransaction('getTransfersByBatch', fabricIdentityForOrganization(org), batchId) as Array<{ fromOrganizationId: string; toOrganizationId: string; status: string }>;
+        if (!transfers.some(t => t.status === 'CONFIRMED' && (t.fromOrganizationId === org.id || t.toOrganizationId === org.id))) {
+          throw error(403, 'Batch is outside your organization’s custody chain');
+        }
+      }
+    }
+    const [manufacturer, currentHolder] = await Promise.all([
+      prisma.organization.findUnique({ where: { id: batch.manufacturerId }, select: { id: true, name: true, kind: true } }),
+      prisma.organization.findUnique({ where: { id: batch.currentHolderId }, select: { id: true, name: true, kind: true } }),
+    ]);
+    const transfers = await evaluateFabricTransaction(
+      'getTransfersByBatch',
+      identityName,
+      batchId,
+    ) as Array<{ status: string }>;
+    let recalled = false;
+    try {
+      await evaluateFabricTransaction('getRecall', identityName, batchId);
+      recalled = true;
+    } catch {}
+    return {
+      id: batch.batchId,
+      medicineName: batch.medicineName,
+      batchNumber: batch.batchNumber,
+      expiryDate: batch.expiryDate,
+      manufacturer,
+      currentHolder,
+      recalled,
+      custodyCompleteness: custodyCompleteness(
+        transfers.filter(t => t.status === 'CONFIRMED').length,
+        transfers.filter(t => t.status === 'PENDING').length,
+      ),
+      pendingTransfers: transfers.filter(t => t.status === 'PENDING').length,
+    };
+  }
   const batch = await prisma.batch.findUnique({
     where: { id: batchId },
     include: {
@@ -595,8 +1086,100 @@ app.get('/batches/:batchId', { preHandler: [app.authenticate] }, async request =
 async function offerTransfer(request: FastifyRequest, reply: FastifyReply) {
   const { user, org } = await loadOrganization(request);
   const { batchId } = parse(z.object({ batchId: idSchema }), request.params);
+  if (fabricEnabled()) {
+    requireOrganizationWrite(user);
+    const { recipientOrganizationId } = parse(
+      z.object({ recipientOrganizationId: idSchema }),
+      request.body,
+    );
+    const recipient = await prisma.organization.findUnique({ where: { id: recipientOrganizationId } });
+    if (!recipient?.approved || recipient.id === org.id) {
+      throw error(422, 'Recipient must be a different approved organization');
+    }
+    const fabricBatch = await evaluateFabricTransaction(
+      'getBatch',
+      fabricIdentityForOrganization(org),
+      batchId,
+    ) as {
+      batchId: string; medicineName: string; strength: string; batchNumber: string;
+      expiryDate: string; quantity: number; commonUse?: string | null;
+      genericName?: string | null; documentSha256?: string | null;
+      manufacturerId: string; currentHolderId: string;
+    };
+    if (fabricBatch.currentHolderId !== org.id) {
+      throw error(403, 'Only the current holder can transfer this batch');
+    }
+    try {
+      await evaluateFabricTransaction('getRecall', fabricIdentityForOrganization(org), batchId);
+      throw error(409, 'Recalled batches cannot be transferred');
+    } catch (cause) {
+      if ((cause as { statusCode?: number }).statusCode === 409) throw cause;
+      if (!(cause instanceof Error) || !cause.message.includes('Recall not found')) throw cause;
+    }
+    const transfers = await evaluateFabricTransaction(
+      'getTransfersByBatch',
+      fabricIdentityForOrganization(org),
+      batchId,
+    ) as Array<{ status: string }>;
+    if (transfers.some(transfer => transfer.status === 'PENDING')) {
+      throw error(409, 'Batch already has a pending transfer');
+    }
+
+    const transferId = randomUUID();
+    const transferResult = await submitFabricTransaction(
+      'offerTransfer',
+      fabricIdentityForOrganization(org),
+      transferId,
+      batchId,
+      JSON.stringify({ toOrganizationId: recipient.id }),
+    );
+    const transfer = transferResult as {
+      transferId: string; batchId: string; fromOrganizationId: string;
+      toOrganizationId: string; status: 'PENDING' | 'CONFIRMED' | 'REJECTED';
+      offeredAt: string; confirmedAt: string | null;
+    };
+    let synchronizationPending = false;
+    try {
+      await mirrorFabricBatch(prisma, fabricBatch);
+      await prisma.$transaction(async tx => {
+        await tx.transfer.upsert({
+          where: { id: transfer.transferId },
+          create: {
+            id: transfer.transferId,
+            batchId: transfer.batchId,
+            fromOrganizationId: transfer.fromOrganizationId,
+            toOrganizationId: transfer.toOrganizationId,
+            status: transfer.status,
+            offeredAt: fabricTimestamp(transfer.offeredAt),
+            confirmedAt: transfer.confirmedAt ? fabricTimestamp(transfer.confirmedAt) : null,
+          },
+          update: {
+            status: transfer.status,
+            offeredAt: fabricTimestamp(transfer.offeredAt),
+            confirmedAt: transfer.confirmedAt ? fabricTimestamp(transfer.confirmedAt) : null,
+          },
+        });
+      });
+    } catch (cause) {
+      synchronizationPending = true;
+      request.log.warn({ cause, transferId: transfer.transferId }, 'Fabric transfer committed but PostgreSQL mirror update is pending');
+    }
+    return reply.code(201).send({
+      id: transfer.transferId,
+      batchId,
+      recipientOrganizationId: transfer.toOrganizationId,
+      status: transfer.status,
+      transaction: {
+        transactionId: transferResult.transactionId,
+        blockNumber: transferResult.blockNumber,
+        status: synchronizationPending ? 'Synchronization pending' : 'Committed',
+      },
+    });
+  }
 
   try {
+    const eventId = randomUUID();
+    const eventAt = new Date();
     const created = await prisma.$transaction(async tx => {
       const batch = await tx.batch.findUnique({ where: { id: batchId } });
       if (!batch) throw error(404, 'Batch not found');
@@ -609,12 +1192,26 @@ async function offerTransfer(request: FastifyRequest, reply: FastifyReply) {
       const pending = await tx.transfer.findFirst({ where: { batchId, status: 'PENDING' } });
       if (pending) throw error(409, 'Batch already has a pending transfer');
       const transfer = await tx.transfer.create({ data: { batchId, fromOrganizationId: org.id, toOrganizationId: recipient.id } });
-      const auditEvent = await audit(tx, batchId, user.id, 'TRANSFER_OFFERED', `Transfer offered to ${recipient.name}`);
+      const auditEvent = await audit(tx, batchId, user.id, 'TRANSFER_OFFERED', `Transfer offered to ${recipient.name}`, eventId, eventAt);
       return { transfer, auditEvent };
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    let fabricResult: Awaited<ReturnType<typeof submitFabricTransaction>> | null = null;
+    if (fabricEnabled()) {
+      const transfer = created.transfer;
+      fabricResult = await submitFabricTransaction('offerTransfer', fabricIdentityForOrganization(org), transfer.id, batchId, JSON.stringify({
+        fromOrganizationId: transfer.fromOrganizationId,
+        toOrganizationId: transfer.toOrganizationId,
+        offeredAt: transfer.offeredAt.toISOString(),
+      }));
+    }
     anchorAuditEvent(created.auditEvent);
     return reply.code(201).send({ id: created.transfer.id, batchId,
-      recipientOrganizationId: created.transfer.toOrganizationId, status: created.transfer.status });
+      recipientOrganizationId: created.transfer.toOrganizationId, status: created.transfer.status,
+      transaction: fabricResult ? {
+        transactionId: fabricResult.transactionId,
+        status: 'Committed',
+        blockNumber: fabricResult.blockNumber,
+      } : { status: 'Submitted' } });
   } catch (err) {
     if (err instanceof Prisma.PrismaClientKnownRequestError && ['P2002', 'P2034'].includes(err.code)) {
       throw error(409, 'Batch already has a pending transfer');
@@ -629,6 +1226,24 @@ app.post('/batches/:batchId/transfers', { preHandler: [app.authenticate] }, offe
 
 app.get('/transfers/incoming', { preHandler: [app.authenticate] }, async (request) => {
   const { org } = await loadOrganization(request);
+  if (fabricEnabled()) {
+    const transfers = await evaluateFabricTransaction(
+      'getPendingTransfersByRecipient',
+      fabricIdentityForOrganization(org),
+      org.id,
+    ) as Array<{ transferId: string; batchId: string; offeredAt: string; fromOrganizationId: string }>;
+    return Promise.all(transfers.map(async transfer => {
+      const batch = await evaluateFabricTransaction('getBatch', fabricIdentityForOrganization(org), transfer.batchId) as { batchNumber: string; medicineName: string };
+      const fromOrganization = await prisma.organization.findUnique({ where: { id: transfer.fromOrganizationId }, select: { name: true, kind: true } });
+      return {
+        id: transfer.transferId,
+        batchId: transfer.batchId,
+        offeredAt: transfer.offeredAt,
+        batch: { batchNumber: batch.batchNumber, medicineName: batch.medicineName },
+        fromOrganization,
+      };
+    }));
+  }
   return prisma.transfer.findMany({ where: { toOrganizationId: org.id, status: 'PENDING' }, orderBy: { offeredAt: 'asc' },
     select: { id: true, batchId: true, offeredAt: true,
       batch: { select: { batchNumber: true, medicineName: true } },
@@ -636,7 +1251,103 @@ app.get('/transfers/incoming', { preHandler: [app.authenticate] }, async (reques
 });
 
 async function confirmTransfer(transferId: string, user: User, org: Organization) {
+  if (fabricEnabled()) {
+    requireOrganizationWrite(user);
+    const pending = await evaluateFabricTransaction(
+      'getTransfer',
+      fabricIdentityForOrganization(org),
+      transferId,
+    ) as {
+      transferId: string; batchId: string; fromOrganizationId: string;
+      toOrganizationId: string; status: 'PENDING' | 'CONFIRMED' | 'REJECTED';
+      offeredAt: string; confirmedAt: string | null;
+    };
+    if (pending.toOrganizationId !== org.id) throw error(404, 'Incoming transfer not found');
+    let result: Awaited<ReturnType<typeof submitFabricTransaction>> | null = null;
+    if (pending.status === 'PENDING') {
+      result = await submitFabricTransaction(
+        'confirmTransfer',
+        fabricIdentityForOrganization(org),
+        transferId,
+        '{}',
+      );
+    } else if (pending.status !== 'CONFIRMED') {
+      throw error(409, 'Transfer is no longer pending');
+    }
+    const confirmed = result
+      ? await evaluateFabricTransaction(
+        'getTransfer',
+        fabricIdentityForOrganization(org),
+        transferId,
+      ) as typeof pending
+      : pending;
+    if (confirmed.status !== 'CONFIRMED') {
+      throw Object.assign(new Error('Fabric transfer confirmation did not pass read-back verification'), { statusCode: 503 });
+    }
+
+    let synchronizationPending = false;
+    try {
+      const batch = await evaluateFabricTransaction(
+        'getBatch',
+        fabricIdentityForOrganization(org),
+        pending.batchId,
+      ) as {
+        batchId: string; medicineName: string; strength: string; batchNumber: string;
+        expiryDate: string; quantity: number; commonUse?: string | null;
+        genericName?: string | null; documentSha256?: string | null;
+        manufacturerId: string; currentHolderId: string;
+      };
+      await mirrorFabricBatch(prisma, batch);
+      await prisma.transfer.upsert({
+        where: { id: pending.transferId },
+        create: {
+          id: pending.transferId,
+          batchId: pending.batchId,
+          fromOrganizationId: pending.fromOrganizationId,
+          toOrganizationId: pending.toOrganizationId,
+          status: confirmed.status,
+          offeredAt: fabricTimestamp(pending.offeredAt),
+          confirmedAt: confirmed.confirmedAt ? fabricTimestamp(confirmed.confirmedAt) : null,
+        },
+        update: {
+          status: confirmed.status,
+          confirmedAt: confirmed.confirmedAt ? fabricTimestamp(confirmed.confirmedAt) : null,
+        },
+      });
+    } catch (cause) {
+      synchronizationPending = true;
+      app.log.warn({ cause, transferId }, 'Fabric transfer confirmation committed but PostgreSQL mirror update is pending');
+    }
+    return {
+      transferId,
+      batchId: pending.batchId,
+      status: 'CONFIRMED',
+      transaction: {
+        ...(result ? {
+          transactionId: result.transactionId,
+          blockNumber: result.blockNumber,
+        } : {}),
+        status: synchronizationPending ? 'Synchronization pending' : 'Committed',
+      },
+    };
+  }
+
   try {
+    requireOrganizationWrite(user);
+    const eventId = randomUUID();
+    const eventAt = new Date();
+    const pending = await prisma.transfer.findUnique({ where: { id: transferId } });
+    if (!pending || pending.toOrganizationId !== org.id) throw error(404, 'Incoming transfer not found');
+    if (pending.status !== 'PENDING') throw error(409, 'Transfer is no longer pending');
+    let fabricResult: Awaited<ReturnType<typeof submitFabricTransaction>> | null = null;
+    if (fabricEnabled()) {
+      fabricResult = await submitFabricTransaction(
+        'confirmTransfer',
+        fabricIdentityForOrganization(org),
+        transferId,
+        '{}',
+      );
+    }
     const confirmed = await prisma.$transaction(async tx => {
       const transfer = await tx.transfer.findUnique({ where: { id: transferId } });
       if (!transfer || transfer.toOrganizationId !== org.id) throw error(404, 'Incoming transfer not found');
@@ -646,11 +1357,18 @@ async function confirmTransfer(transferId: string, user: User, org: Organization
       if (batch.recalled) throw error(409, 'Recalled batches cannot be confirmed');
       await tx.transfer.update({ where: { id: transfer.id }, data: { status: 'CONFIRMED', confirmedAt: new Date() } });
       await tx.batch.update({ where: { id: batch.id }, data: { currentHolderId: org.id } });
-      const auditEvent = await audit(tx, batch.id, user.id, 'TRANSFER_CONFIRMED', `Transfer confirmed by ${org.name}`);
+      const auditEvent = await audit(tx, batch.id, user.id, 'TRANSFER_CONFIRMED', `Transfer confirmed by ${org.name}`, eventId, eventAt);
       return { response: { transferId, batchId: batch.id, status: 'CONFIRMED' }, auditEvent };
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
     anchorAuditEvent(confirmed.auditEvent);
-    return confirmed.response;
+    return {
+      ...confirmed.response,
+      transaction: fabricResult ? {
+        transactionId: fabricResult.transactionId,
+        status: 'Committed',
+        blockNumber: fabricResult.blockNumber,
+      } : { status: 'Submitted' },
+    };
   } catch (err) {
     if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2034') throw error(409, 'Concurrent transfer update; retry the request');
     throw err;
@@ -660,6 +1378,16 @@ async function confirmTransfer(transferId: string, user: User, org: Organization
 app.post('/batches/:batchId/accept', { preHandler: [app.authenticate] }, async request => {
   const { user, org } = await loadOrganization(request);
   const { batchId } = parse(z.object({ batchId: idSchema }), request.params);
+  if (fabricEnabled()) {
+    const transfers = await evaluateFabricTransaction(
+      'getTransfersByBatch',
+      fabricIdentityForOrganization(org),
+      batchId,
+    ) as Array<{ transferId: string; toOrganizationId: string; status: string }>;
+    const transfer = transfers.find(item => item.toOrganizationId === org.id && item.status === 'PENDING');
+    if (!transfer) throw error(404, 'Incoming transfer not found');
+    return confirmTransfer(transfer.transferId, user, org);
+  }
   const transfer = await prisma.transfer.findFirst({ where: { batchId, status: 'PENDING' } });
   if (!transfer || transfer.toOrganizationId !== org.id) throw error(404, 'Incoming transfer not found');
   return confirmTransfer(transfer.id, user, org);
@@ -675,21 +1403,133 @@ app.post('/transfers/:transferId/accept', { preHandler: [app.authenticate] }, as
 app.post('/batches/:batchId/reject', { preHandler: [app.authenticate] }, async request => {
   const { user, org } = await loadOrganization(request);
   const { batchId } = parse(z.object({ batchId: idSchema }), request.params);
+  if (fabricEnabled()) {
+    requireOrganizationWrite(user);
+    const pending = await evaluateFabricTransaction(
+      'getTransfersByBatch',
+      fabricIdentityForOrganization(org),
+      batchId,
+    ) as Array<{
+      transferId: string; batchId: string; fromOrganizationId: string;
+      toOrganizationId: string; status: 'PENDING' | 'CONFIRMED' | 'REJECTED';
+      offeredAt: string; confirmedAt: string | null;
+    }>;
+    const transfer = pending.find(item => item.toOrganizationId === org.id && item.status === 'PENDING');
+    if (!transfer) throw error(404, 'Incoming transfer not found');
+    const fabricResult = await submitFabricTransaction(
+      'rejectTransfer',
+      fabricIdentityForOrganization(org),
+      transfer.transferId,
+      '{}',
+    );
+    const rejected = await evaluateFabricTransaction(
+      'getTransfer',
+      fabricIdentityForOrganization(org),
+      transfer.transferId,
+    ) as typeof transfer;
+    if (rejected.status !== 'REJECTED') {
+      throw Object.assign(new Error('Fabric transfer rejection did not pass read-back verification'), { statusCode: 503 });
+    }
+
+    let synchronizationPending = false;
+    try {
+      const batch = await evaluateFabricTransaction(
+        'getBatch',
+        fabricIdentityForOrganization(org),
+        batchId,
+      ) as {
+        batchId: string; medicineName: string; strength: string; batchNumber: string;
+        expiryDate: string; quantity: number; commonUse?: string | null;
+        genericName?: string | null; documentSha256?: string | null;
+        manufacturerId: string; currentHolderId: string;
+      };
+      await mirrorFabricBatch(prisma, batch);
+      await prisma.transfer.upsert({
+        where: { id: rejected.transferId },
+        create: {
+          id: rejected.transferId,
+          batchId: rejected.batchId,
+          fromOrganizationId: rejected.fromOrganizationId,
+          toOrganizationId: rejected.toOrganizationId,
+          status: rejected.status,
+          offeredAt: fabricTimestamp(rejected.offeredAt),
+          confirmedAt: rejected.confirmedAt ? fabricTimestamp(rejected.confirmedAt) : null,
+        },
+        update: { status: rejected.status },
+      });
+    } catch (cause) {
+      synchronizationPending = true;
+      request.log.warn({ cause, transferId: rejected.transferId }, 'Fabric transfer rejection committed but PostgreSQL mirror update is pending');
+    }
+    return {
+      transferId: rejected.transferId,
+      batchId,
+      status: rejected.status,
+      transaction: {
+        transactionId: fabricResult.transactionId,
+        blockNumber: fabricResult.blockNumber,
+        status: synchronizationPending ? 'Synchronization pending' : 'Committed',
+      },
+    };
+  }
+
+  const eventId = randomUUID();
+  const eventAt = new Date();
   const rejected = await prisma.$transaction(async tx => {
     const transfer = await tx.transfer.findFirst({ where: { batchId, status: 'PENDING' } });
     if (!transfer || transfer.toOrganizationId !== org.id) throw error(404, 'Incoming transfer not found');
     requireOrganizationWrite(user);
     await tx.transfer.update({ where: { id: transfer.id }, data: { status: 'REJECTED' } });
-    const auditEvent = await audit(tx, batchId, user.id, 'TRANSFER_REJECTED', 'Transfer rejected by recipient');
+    const auditEvent = await audit(tx, batchId, user.id, 'TRANSFER_REJECTED', 'Transfer rejected by recipient', eventId, eventAt);
     return { transfer, auditEvent };
   }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  let fabricResult: Awaited<ReturnType<typeof submitFabricTransaction>> | null = null;
+  if (fabricEnabled()) {
+    fabricResult = await submitFabricTransaction(
+      'rejectTransfer',
+      fabricIdentityForOrganization(org),
+      rejected.transfer.id,
+      '{}',
+    );
+  }
   anchorAuditEvent(rejected.auditEvent);
-  return { transferId: rejected.transfer.id, batchId, status: 'REJECTED' };
+  return { transferId: rejected.transfer.id, batchId, status: 'REJECTED',
+    transaction: fabricResult ? {
+      transactionId: fabricResult.transactionId,
+      status: 'Committed',
+      blockNumber: fabricResult.blockNumber,
+    } : { status: 'Submitted' } };
 });
 
 app.get('/batches/:batchId/transfers', { preHandler: [app.authenticate] }, async request => {
   const user = await loadUser(request);
   const { batchId } = parse(z.object({ batchId: idSchema }), request.params);
+  if (fabricEnabled()) {
+    let identityName = 'REGULATOR';
+    if (user.role === 'ORGANIZATION') {
+      const { org } = await loadOrganization(request);
+      identityName = fabricIdentityForOrganization(org);
+    }
+    const transfers = await evaluateFabricTransaction(
+      'getTransfersByBatch',
+      identityName,
+      batchId,
+    ) as Array<{ transferId: string; status: string; offeredAt: string; confirmedAt: string | null; fromOrganizationId: string; toOrganizationId: string }>;
+    return Promise.all(transfers.map(async transfer => {
+      const [fromOrganization, toOrganization] = await Promise.all([
+        prisma.organization.findUnique({ where: { id: transfer.fromOrganizationId }, select: { id: true, name: true, kind: true } }),
+        prisma.organization.findUnique({ where: { id: transfer.toOrganizationId }, select: { id: true, name: true, kind: true } }),
+      ]);
+      return {
+        id: transfer.transferId,
+        status: transfer.status,
+        offeredAt: transfer.offeredAt,
+        confirmedAt: transfer.confirmedAt,
+        fromOrganization,
+        toOrganization,
+      };
+    }));
+  }
   const batch = await prisma.batch.findUnique({ where: { id: batchId }, select: { id: true } });
   if (!batch) throw error(404, 'Batch not found');
   const where: Prisma.TransferWhereInput = { batchId };
@@ -709,6 +1549,39 @@ async function createRecall(
   severity: RecallSeverity,
   actor: User,
 ) {
+  if (fabricEnabled()) {
+    const fabricResult = await submitFabricTransaction(
+      'initiateRecall',
+      'REGULATOR',
+      batchId,
+      JSON.stringify({ reason, severity }),
+    );
+    const recall = await evaluateFabricTransaction('getRecall', 'REGULATOR', batchId) as {
+      batchId: string; reason: string; severity: string;
+    };
+    if (recall.reason !== reason || recall.severity !== severity) {
+      throw Object.assign(new Error('Fabric recall did not pass read-back verification'), { statusCode: 503 });
+    }
+    let synchronizationPending = false;
+    try {
+      await reconcileFabricMirrors(prisma, app.log);
+    } catch (cause) {
+      synchronizationPending = true;
+      app.log.warn({ cause, batchId }, 'Fabric recall committed but PostgreSQL mirror update is pending');
+    }
+    return {
+      id: batchId,
+      recalled: true,
+      transaction: {
+        transactionId: fabricResult.transactionId,
+        blockNumber: fabricResult.blockNumber,
+        status: synchronizationPending ? 'Synchronization pending' : 'Committed',
+      },
+    };
+  }
+
+  const eventId = randomUUID();
+  const eventAt = new Date();
   const result = await prisma.$transaction(async tx => {
     const batch = await tx.batch.findUnique({
       where: { id: batchId },
@@ -738,11 +1611,12 @@ async function createRecall(
     await tx.recallAcknowledgment.createMany({
       data: [...organizationIds].map(orgId => ({ recallId: batchId, orgId })),
     });
-    const auditEvent = await audit(tx, batchId, actor.id, 'RECALLED', reason);
+    const auditEvent = await audit(tx, batchId, actor.id, 'RECALLED', reason, eventId, eventAt);
     return { batch: updated, auditEvent };
   });
   anchorAuditEvent(result.auditEvent);
-  return { id: result.batch.id, recalled: result.batch.recalled };
+  return { id: result.batch.id, recalled: result.batch.recalled,
+    transaction: { status: 'Submitted' } };
 }
 
 app.post('/recalls', { preHandler: [app.authenticate] }, async request => {
@@ -767,6 +1641,33 @@ app.post('/batches/:batchId/recall', { preHandler: [app.authenticate] }, async r
 
 app.get('/recalls/active', { preHandler: [app.authenticate] }, async request => {
   const { org } = await loadOrganization(request);
+  if (fabricEnabled()) {
+    const acknowledgments = await evaluateFabricTransaction(
+      'getRecallAcknowledgmentsByOrganization',
+      fabricIdentityForOrganization(org),
+      org.id,
+    ) as Array<{ batchId: string; status: 'PENDING' | 'ACKNOWLEDGED'; acknowledgedAt: string | null }>;
+    return Promise.all(acknowledgments.map(async acknowledgment => {
+      const recall = await evaluateFabricTransaction(
+        'getRecall',
+        fabricIdentityForOrganization(org),
+        acknowledgment.batchId,
+      ) as { batchId: string; reason: string; severity: string };
+      const batch = await prisma.batch.findUnique({
+        where: { id: acknowledgment.batchId },
+        select: { batchNumber: true, medicineName: true },
+      });
+      return {
+        id: acknowledgment.batchId,
+        batchNumber: batch?.batchNumber ?? '',
+        medicineName: batch?.medicineName ?? '',
+        reason: recall.reason,
+        severity: recall.severity,
+        status: acknowledgment.status,
+        acknowledgedAt: acknowledgment.acknowledgedAt,
+      };
+    }));
+  }
   const acknowledgments = await prisma.recallAcknowledgment.findMany({
     where: { orgId: org.id, recall: { recalled: true } },
     orderBy: { createdAt: 'desc' },
@@ -798,6 +1699,42 @@ app.get('/recalls/active', { preHandler: [app.authenticate] }, async request => 
 app.get('/recalls/:recallId', { preHandler: [app.authenticate] }, async request => {
   const user = await loadUser(request);
   const { recallId } = parse(z.object({ recallId: idSchema }), request.params);
+  if (fabricEnabled()) {
+    let identityName = 'REGULATOR';
+    if (user.role === 'ORGANIZATION') {
+      const { org } = await loadOrganization(request);
+      identityName = fabricIdentityForOrganization(org);
+    }
+    let recall: { batchId: string; reason: string; severity: string };
+    try {
+      recall = await evaluateFabricTransaction('getRecall', identityName, recallId);
+    } catch (err) {
+      throw err instanceof Error && err.message.includes('Recall not found') ? error(404, 'Recall not found') : err;
+    }
+    const batch = await prisma.batch.findUnique({
+      where: { id: recallId },
+      select: { medicineName: true, batchNumber: true },
+    });
+    let acknowledgments: Array<{ batchId: string; organizationId: string; status: string; acknowledgedAt: string | null }> = [];
+    if (user.role === 'ORGANIZATION' && user.organizationId) {
+      acknowledgments = await evaluateFabricTransaction(
+        'getRecallAcknowledgmentsByOrganization',
+        identityName,
+        user.organizationId,
+      ) as Array<{ batchId: string; organizationId: string; status: string; acknowledgedAt: string | null }>;
+      if (!acknowledgments.some(item => item.batchId === recallId)) {
+        throw error(403, 'Recall is not in your organization’s custody chain');
+      }
+    }
+    return {
+      id: recall.batchId,
+      medicineName: batch?.medicineName ?? '',
+      batchNumber: batch?.batchNumber ?? '',
+      reason: recall.reason,
+      severity: recall.severity,
+      acknowledgments: acknowledgments.filter(item => item.batchId === recallId),
+    };
+  }
   const recall = await prisma.batch.findUnique({
     where: { id: recallId },
     select: {
@@ -839,6 +1776,59 @@ app.get('/recalls/:recallId', { preHandler: [app.authenticate] }, async request 
 app.post('/recalls/:recallId/acknowledge', { preHandler: [app.authenticate] }, async request => {
   const { user, org } = await loadOrganization(request);
   const { recallId } = parse(z.object({ recallId: idSchema }), request.params);
+  if (fabricEnabled()) {
+    requireOrganizationWrite(user);
+    const acknowledgments = await evaluateFabricTransaction(
+      'getRecallAcknowledgmentsByOrganization',
+      fabricIdentityForOrganization(org),
+      org.id,
+    ) as Array<{ batchId: string; organizationId: string; status: 'PENDING' | 'ACKNOWLEDGED'; acknowledgedAt: string | null }>;
+    const acknowledgment = acknowledgments.find(item => item.batchId === recallId);
+    if (!acknowledgment) throw error(404, 'Pending recall acknowledgment not found for this organization');
+
+    let fabricResult: Awaited<ReturnType<typeof submitFabricTransaction>> | null = null;
+    if (acknowledgment.status === 'PENDING') {
+      fabricResult = await submitFabricTransaction(
+        'acknowledgeRecall',
+        fabricIdentityForOrganization(org),
+        recallId,
+        '{}',
+      );
+    }
+    const verifiedAcknowledgments = await evaluateFabricTransaction(
+      'getRecallAcknowledgmentsByOrganization',
+      fabricIdentityForOrganization(org),
+      org.id,
+    ) as typeof acknowledgments;
+    const verified = verifiedAcknowledgments.find(item => item.batchId === recallId);
+    if (!verified || verified.status !== 'ACKNOWLEDGED') {
+      throw Object.assign(new Error('Fabric recall acknowledgment did not pass read-back verification'), { statusCode: 503 });
+    }
+
+    let synchronizationPending = false;
+    try {
+      await reconcileFabricMirrors(prisma, app.log);
+    } catch (cause) {
+      synchronizationPending = true;
+      app.log.warn({ cause, recallId }, 'Fabric recall acknowledgment committed but PostgreSQL mirror update is pending');
+    }
+    return {
+      id: recallId,
+      orgId: org.id,
+      status: verified.status,
+      acknowledgedAt: verified.acknowledgedAt,
+      transaction: {
+        ...(fabricResult ? {
+          transactionId: fabricResult.transactionId,
+          blockNumber: fabricResult.blockNumber,
+        } : {}),
+        status: synchronizationPending ? 'Synchronization pending' : 'Committed',
+      },
+    };
+  }
+
+  const eventId = randomUUID();
+  const eventAt = new Date();
   const result = await prisma.$transaction(async tx => {
     const acknowledgment = await tx.recallAcknowledgment.findFirst({
       where: { recallId, orgId: org.id, status: 'PENDING' },
@@ -858,11 +1848,16 @@ app.post('/recalls/:recallId/acknowledge', { preHandler: [app.authenticate] }, a
       user.id,
       'RECALL_ACKNOWLEDGED',
       `${org.name} acknowledged the recall`,
+      eventId,
+      eventAt,
     );
     return { acknowledgment: updated, auditEvent };
   });
   anchorAuditEvent(result.auditEvent);
-  return result.acknowledgment;
+  return {
+    ...result.acknowledgment,
+    transaction: { status: 'Submitted' },
+  };
 });
 
 app.get('/medicine-info/:name', { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } }, async request => {
@@ -909,48 +1904,202 @@ app.get('/medicine-info/:name', { config: { rateLimit: { max: 30, timeWindow: '1
 });
 
 app.get('/verify/:batchId', { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } }, async (request) => {
-  const { batchId } = parse(z.object({ batchId: idSchema }), request.params);
-  const batch = await prisma.batch.findUnique({ where: { id: batchId }, include: {
-    manufacturer: { select: { name: true } }, currentHolder: { select: { name: true } },
-    auditEvents: { orderBy: { createdAt: 'asc' }, select: {
-      id: true, batchId: true, actorUserId: true, eventType: true, details: true,
-      createdAt: true, eventHash: true,
-    } },
-  } });
-  if (!batch) return { status: 'INVALID_IDENTIFIER', message: 'No registered batch matches this identifier.' };
-  const today = new Date(new Date().toISOString().slice(0, 10));
-  const status = batch.recalled ? 'RECALLED' : batch.expiryDate < today ? 'EXPIRED' : 'RECORDED';
-  const relevantEvents = batch.auditEvents.filter(e => ['REGISTERED', 'TRANSFER_ACCEPTED', 'TRANSFER_CONFIRMED', 'RECALLED'].includes(e.eventType));
-  const custodyHistory = await Promise.all(relevantEvents.map(async event => {
-    let chainStatus: 'VERIFIED' | 'PENDING' | 'INTEGRITY_MISMATCH' = 'PENDING';
-    if (event.eventHash && hashAuditEvent(event) !== event.eventHash) {
-      chainStatus = 'INTEGRITY_MISMATCH';
-    } else if (event.eventHash) {
-      try {
-        if (await verifyAuditHash(event.eventHash)) chainStatus = 'VERIFIED';
-      } catch {
-        // The public registry remains available while the local chain is offline.
+  const { batchId: identifier } = parse(z.object({
+    batchId: z.string().trim().min(2).max(200).regex(/^[A-Za-z0-9._:/|\- ]+$/),
+  }), request.params);
+  const isUuid = z.string().uuid().safeParse(identifier).success;
+  const matches = await prisma.batch.findMany({
+    where: {
+      OR: [
+        ...(isUuid ? [{ id: identifier }] : []),
+        { batchNumber: { equals: identifier, mode: 'insensitive' } },
+        { medicineId: { equals: identifier, mode: 'insensitive' } },
+        { qrCodeValue: { equals: identifier, mode: 'insensitive' } },
+      ],
+    },
+    include: {
+      manufacturer: { select: { name: true, address: true, licenseNumber: true, countryOfOrigin: true } },
+      currentHolder: { select: { name: true } },
+      medicineMaster: {
+        select: { medicineId: true, genericName: true, marketingAuthorization: true, description: true },
+      },
+      auditEvents: { orderBy: { createdAt: 'asc' }, select: {
+        id: true, batchId: true, actorUserId: true, eventType: true, details: true,
+        createdAt: true, eventHash: true,
+      } },
+    },
+    take: 2,
+  });
+  if (matches.length > 1) {
+    return {
+      status: 'AMBIGUOUS_IDENTIFIER',
+      message: 'More than one registered batch matches this identifier. Enter the complete batch number or scan its QR code.',
+    };
+  }
+  const batch = matches[0];
+  if (!batch) {
+    return { status: 'INVALID_IDENTIFIER', message: 'No registered batch matches this identifier.' };
+  }
+
+  type LedgerBatch = {
+    medicineName: string;
+    strength: string;
+    commonUse?: string | null;
+    genericName?: string | null;
+    batchNumber: string;
+    expiryDate: string;
+    manufacturerId: string;
+    currentHolderId: string;
+  };
+  let ledgerStatus: 'MATCHED' | 'NOT_FOUND' | 'NOT_CONFIGURED' | 'UNAVAILABLE' | 'MISMATCH' =
+    'NOT_CONFIGURED';
+  let ledgerBatch: LedgerBatch | null = null;
+  let fabricEvents: Array<{
+    eventType: string;
+    details: string;
+    recordedAt: string;
+    eventHash?: string;
+  }> = [];
+  let ledgerRecall = false;
+
+  if (fabricEnabled()) {
+    try {
+      ledgerBatch = await evaluateFabricTransaction('getBatch', 'default', batch.id);
+      if (!ledgerBatch) {
+        throw new Error('Fabric returned an empty batch record');
+      }
+      const ledgerExpiry = ledgerBatch.expiryDate.slice(0, 10);
+      const databaseExpiry = batch.expiryDate.toISOString().slice(0, 10);
+      const matchesDatabase =
+        ledgerBatch.medicineName === batch.medicineName &&
+        ledgerBatch.strength === batch.strength &&
+        ledgerBatch.batchNumber.toLowerCase() === batch.batchNumber.toLowerCase() &&
+        ledgerExpiry === databaseExpiry &&
+        ledgerBatch.manufacturerId === batch.manufacturerId &&
+        ledgerBatch.currentHolderId === batch.currentHolderId;
+      ledgerStatus = matchesDatabase ? 'MATCHED' : 'MISMATCH';
+
+      if (matchesDatabase) {
+        fabricEvents = await evaluateFabricTransaction(
+          'getBatchHistory',
+          'default',
+          batch.id,
+        );
+        try {
+          await evaluateFabricTransaction('getRecall', 'default', batch.id);
+          ledgerRecall = true;
+        } catch (err) {
+          if (!(err instanceof Error) || !err.message.includes('Recall not found')) {
+            ledgerStatus = 'UNAVAILABLE';
+          }
+        }
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('Batch not found')) {
+        ledgerStatus = 'NOT_FOUND';
+      } else if (batch.isDemoRecord) {
+        ledgerStatus = 'UNAVAILABLE';
+      } else {
+        throw err;
       }
     }
-    return {
+  }
+
+  const today = new Date().toISOString().slice(0, 10);
+  const expiryDate = batch.expiryDate.toISOString().slice(0, 10);
+  const recalled = batch.recalled || ledgerRecall;
+  const expired = expiryDate < today;
+  const status = recalled
+    ? 'RECALLED'
+    : ledgerStatus === 'MISMATCH'
+      ? 'SUSPICIOUS'
+      : expired
+        ? 'EXPIRED'
+        : 'RECORDED';
+
+  const relevantEvents = batch.auditEvents.filter(event =>
+    ['REGISTERED', 'TRANSFER_ACCEPTED', 'TRANSFER_CONFIRMED', 'RECALLED'].includes(event.eventType),
+  );
+  const custodyHistory = fabricEvents.length
+    ? fabricEvents.map(event => ({
       event: event.eventType,
-      details: event.eventType === 'REGISTERED' ? 'Batch registered' : event.eventType === 'RECALLED' ? 'Recall issued' : 'Custody transfer confirmed',
+      details: event.details,
+      at: fabricTimestamp(event.recordedAt).toISOString(),
+      chainStatus: event.eventHash ? 'VERIFIED' : 'PENDING',
+    }))
+    : relevantEvents.map(event => ({
+      event: event.eventType,
+      details: event.details,
       at: event.createdAt,
-      chainStatus,
-    };
-  }));
-  return { status, medicineName: batch.medicineName, strength: batch.strength, commonUse: batch.commonUse,
-    genericName: batch.genericName,
+      chainStatus: event.eventHash && hashAuditEvent(event) !== event.eventHash
+        ? 'INTEGRITY_MISMATCH'
+        : 'PENDING',
+    }));
+
+  const notice = batch.isDemoRecord
+    ? ledgerStatus === 'MATCHED'
+      ? 'Demonstration record loaded from Neon and matched with its Fabric batch record. This demo does not prove the physical medicine pack is genuine.'
+      : `Demonstration record loaded from Neon. Fabric status: ${ledgerStatus.toLowerCase().replaceAll('_', ' ')}. This demo does not prove the physical medicine pack is genuine.`
+    : ledgerStatus === 'MATCHED'
+      ? 'Neon batch details match the Fabric record. This database and ledger check does not prove the physical medicine pack is genuine.'
+      : `A Neon registry record was found, but Fabric status is ${ledgerStatus.toLowerCase().replaceAll('_', ' ')}. Do not treat this as blockchain-verified.`;
+
+  return {
+    status,
+    isDemoRecord: batch.isDemoRecord,
+    recordSource: batch.isDemoRecord ? 'Neon demonstration database' : 'Neon registered medicine database',
+    ledgerStatus,
+    medicineName: batch.medicineName,
+    strength: batch.strength,
+    commonUse: batch.commonUse,
+    genericName: batch.genericName || batch.medicineMaster?.genericName || null,
+    medicineId: batch.medicineId || batch.medicineMaster?.medicineId || null,
     batchNumber: batch.batchNumber,
-    expiryDate: batch.expiryDate.toISOString().slice(0, 10), manufacturer: batch.manufacturer.name,
+    expiryDate,
+    manufacturingDate: batch.manufacturingDate?.toISOString().slice(0, 10) ?? null,
+    manufacturer: batch.manufacturer.name,
+    manufacturerAddress: batch.manufacturer.address,
+    manufacturerLicense: batch.manufacturer.licenseNumber,
+    manufacturingCountry: batch.countryOfOrigin || batch.manufacturer.countryOfOrigin,
+    marketingAuthorization: batch.marketingAuthorization || batch.medicineMaster?.marketingAuthorization || null,
+    composition: batch.composition || null,
+    dosageForm: batch.dosageForm || null,
+    category: batch.category || null,
     currentHolder: batch.currentHolder.name,
+    recalled,
+    recallReason: batch.recallReason,
     custodyHistory,
-    notice: 'This result checks registry records only; it cannot prove the physical medicine is genuine.' };
+    notice,
+  };
 });
 
-app.addHook('onClose', async () => { await prisma.$disconnect(); });
+app.addHook('onClose', async () => {
+  if (fabricReconciliationTimer) clearInterval(fabricReconciliationTimer);
+  await prisma.$disconnect();
+  const { closeFabricGateway } = await import('./fabric.js');
+  await closeFabricGateway();
+});
+let fabricReconciliationTimer: NodeJS.Timeout | undefined;
 try {
   await app.listen({ port: env.PORT, host: env.HOST });
+  if (fabricEnabled()) {
+    let running = false;
+    const reconcile = async () => {
+      if (running) return;
+      running = true;
+      try {
+        const result = await reconcileFabricMirrors(prisma, app.log);
+        app.log.info({ result }, 'Fabric mirror reconciliation completed');
+      } catch (cause) {
+        app.log.warn({ cause }, 'Fabric mirror reconciliation will retry');
+      } finally {
+        running = false;
+      }
+    };
+    void reconcile();
+    fabricReconciliationTimer = setInterval(() => void reconcile(), 60_000);
+    fabricReconciliationTimer.unref();
+  }
 } catch (err) {
   app.log.error(err);
   process.exit(1);

@@ -13,6 +13,7 @@ import {
 const VALID_INPUT = /^[A-Za-z0-9._:/|\- ]{2,200}$/;
 
 const DEMO_SAMPLES = [
+  { id: "ANANTA-AMX-001", label: "ANANTA-AMX-001 (Verified Demo)" },
   { id: "MED-IN-AMX-001", label: "MED-IN-AMX-001 (Verified Demo)" },
   { id: "MED-IN-PAR-002", label: "MED-IN-PAR-002 (Verified Demo)" },
   { id: "MED-IN-MET-003", label: "MED-IN-MET-003 (Expired Demo)" },

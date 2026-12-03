@@ -37,19 +37,60 @@ enum RecallSeverity {
   CRITICAL
 }
 
+enum SafetyReportCategory {
+  SUSPECTED_COUNTERFEIT
+  PACKAGING_TAMPERING
+  BATCH_MISMATCH
+  RECALL_CONCERN
+  OTHER
+}
+
+enum SafetyReportStatus {
+  OPEN
+  UNDER_REVIEW
+  REFERRED
+  CLOSED
+}
+
 model Organization {
   id                    String                 @id @default(uuid()) @db.Uuid
   name                  String                 @db.VarChar(160)
   kind                  OrganizationKind
   licenseNumber         String                 @unique @db.VarChar(100)
+  address               String?                @db.VarChar(255)
+  countryOfOrigin       String?                @db.VarChar(80)
   approved              Boolean                @default(false)
   users                 User[]
+  medicineMasters       MedicineMaster[]       @relation("MasterManufacturer")
   manufactured          Batch[]                @relation("Manufacturer")
   holdings              Batch[]                @relation("CurrentHolder")
   sentTransfers         Transfer[]             @relation("TransferFrom")
   recvTransfers         Transfer[]             @relation("TransferTo")
   recallAcknowledgments RecallAcknowledgment[]
+  batchRegistrationOperations BatchRegistrationOperation[]
   createdAt             DateTime               @default(now()) @db.Timestamptz(3)
+}
+
+model MedicineMaster {
+  id                     String       @id @default(uuid()) @db.Uuid
+  medicineId             String       @unique @db.VarChar(64)
+  medicineName           String       @db.VarChar(160)
+  brandName              String       @db.VarChar(160)
+  genericName            String?      @db.VarChar(160)
+  composition            String       @db.Text
+  strength               String       @db.VarChar(80)
+  dosageForm             String       @db.VarChar(80)
+  category               String       @db.VarChar(120)
+  description            String?      @db.Text
+  marketingAuthorization String?      @db.VarChar(160)
+  countryOfOrigin        String       @default("India") @db.VarChar(80)
+  manufacturerId         String       @db.Uuid
+  manufacturer           Organization @relation("MasterManufacturer", fields: [manufacturerId], references: [id], onDelete: Restrict)
+  batches                Batch[]
+  createdAt              DateTime     @default(now()) @db.Timestamptz(3)
+  updatedAt              DateTime     @updatedAt @db.Timestamptz(3)
+
+  @@index([medicineName])
 }
 
 model User {
@@ -64,33 +105,69 @@ model User {
   organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Restrict)
   active         Boolean       @default(true)
   auditEvents    AuditEvent[]
+  reviewedSafetyReports SafetyReport[] @relation("SafetyReportReviewer")
+  safetyReportReviews SafetyReportReview[] @relation("SafetyReportReviewReviewer")
   createdAt      DateTime      @default(now()) @db.Timestamptz(3)
 }
 
 model Batch {
-  id                    String                 @id @default(uuid()) @db.Uuid
-  medicineName          String                 @db.VarChar(160)
-  strength              String                 @db.VarChar(80)
-  batchNumber           String                 @db.VarChar(100)
-  expiryDate            DateTime               @db.Date
-  quantity              Int
-  commonUse             String?
-  genericName           String?
-  manufacturerId        String                 @db.Uuid
-  manufacturer          Organization           @relation("Manufacturer", fields: [manufacturerId], references: [id], onDelete: Restrict)
-  currentHolderId       String                 @db.Uuid
-  currentHolder         Organization           @relation("CurrentHolder", fields: [currentHolderId], references: [id], onDelete: Restrict)
-  documentSha256        String?                @db.Char(64)
-  recalled              Boolean                @default(false)
-  recallReason          String?                @db.Text
-  recallSeverity        RecallSeverity?
-  transfers             Transfer[]
-  auditEvents           AuditEvent[]
-  recallAcknowledgments RecallAcknowledgment[]
-  createdAt             DateTime               @default(now()) @db.Timestamptz(3)
+  id                     String                 @id @default(uuid()) @db.Uuid
+  medicineMasterId       String?                @db.Uuid
+  medicineMaster         MedicineMaster?        @relation(fields: [medicineMasterId], references: [id], onDelete: SetNull)
+  medicineId             String?                @unique @db.VarChar(64)
+  medicineName           String                 @db.VarChar(160)
+  brandName              String?                @db.VarChar(160)
+  strength               String                 @db.VarChar(80)
+  composition            String?                @db.Text
+  dosageForm             String?                @db.VarChar(80)
+  category               String?                @db.VarChar(120)
+  countryOfOrigin        String?                @db.VarChar(80)
+  marketingAuthorization String?                @db.VarChar(160)
+  batchNumber            String                 @db.VarChar(100)
+  manufacturingDate      DateTime?              @db.Date
+  expiryDate             DateTime               @db.Date
+  quantity               Int
+  commonUse              String?
+  genericName            String?
+  qrCodeValue            String?                @unique @db.VarChar(160)
+  verificationStatus     String                 @default("VERIFIED") @db.VarChar(32)
+  isDemoRecord           Boolean                @default(false)
+  manufacturerId         String                 @db.Uuid
+  manufacturer           Organization           @relation("Manufacturer", fields: [manufacturerId], references: [id], onDelete: Restrict)
+  currentHolderId        String                 @db.Uuid
+  currentHolder          Organization           @relation("CurrentHolder", fields: [currentHolderId], references: [id], onDelete: Restrict)
+  documentSha256         String?                @db.Char(64)
+  recalled               Boolean                @default(false)
+  recallReason           String?                @db.Text
+  recallSeverity         RecallSeverity?
+  transfers              Transfer[]
+  auditEvents            AuditEvent[]
+  recallAcknowledgments  RecallAcknowledgment[]
+  createdAt              DateTime               @default(now()) @db.Timestamptz(3)
+  updatedAt              DateTime               @default(now()) @updatedAt @db.Timestamptz(3)
 
   @@index([currentHolderId, createdAt])
   @@index([batchNumber])
+  @@index([medicineName])
+}
+
+model BatchRegistrationOperation {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @db.Uuid
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  idempotencyKey String       @db.VarChar(128)
+  registrationKey String?     @db.VarChar(100)
+  requestHash    String       @db.Char(64)
+  batchId        String       @db.Uuid
+  status         String       @default("PREPARED") @db.VarChar(16)
+  transactionId  String?      @db.VarChar(128)
+  blockNumber    BigInt?
+  createdAt      DateTime     @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime     @updatedAt @db.Timestamptz(3)
+
+  @@unique([organizationId, idempotencyKey])
+  @@unique([organizationId, registrationKey])
+  @@index([status, updatedAt])
 }
 
 model Transfer {
@@ -136,4 +213,35 @@ model AuditEvent {
   txHash      String?  @unique @db.VarChar(66)
 
   @@index([batchId, createdAt])
+}
+
+model SafetyReport {
+  id                 String               @id @default(uuid()) @db.Uuid
+  category           SafetyReportCategory
+  batchIdentifier    String?              @db.VarChar(128)
+  description        String               @db.Text
+  status             SafetyReportStatus   @default(OPEN)
+  reviewerUserId     String?              @db.Uuid
+  reviewer           User?                @relation("SafetyReportReviewer", fields: [reviewerUserId], references: [id], onDelete: SetNull)
+  reviewerNotes      String?              @db.Text
+  reviewedAt         DateTime?            @db.Timestamptz(3)
+  createdAt          DateTime             @default(now()) @db.Timestamptz(3)
+  updatedAt          DateTime             @updatedAt @db.Timestamptz(3)
+  reviews              SafetyReportReview[]
+
+  @@index([status, createdAt])
+  @@index([batchIdentifier])
+}
+
+model SafetyReportReview {
+  id              String             @id @default(uuid()) @db.Uuid
+  safetyReportId  String             @db.Uuid
+  safetyReport    SafetyReport       @relation(fields: [safetyReportId], references: [id], onDelete: Cascade)
+  reviewerUserId  String             @db.Uuid
+  reviewer        User               @relation("SafetyReportReviewReviewer", fields: [reviewerUserId], references: [id], onDelete: Restrict)
+  status          SafetyReportStatus
+  notes           String             @db.Text
+  reviewedAt      DateTime           @default(now()) @db.Timestamptz(3)
+
+  @@index([safetyReportId, reviewedAt])
 }

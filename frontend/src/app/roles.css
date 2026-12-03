@@ -2126,6 +2126,11 @@ td small {
   background: #f0fdf4;
   color: #166534;
 }
+.consumer-result-banner.is-recorded {
+  border-color: #bfdbfe;
+  background: #eff6ff;
+  color: #1e3a5f;
+}
 .consumer-result-banner.is-recalled,
 .consumer-record-status.is-recalled {
   border-color: #fecaca;
@@ -2158,6 +2163,42 @@ td small {
   font-size: 0.95rem;
   font-weight: 500;
 }
+.consumer-demo-records {
+  margin-top: 1.25rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--color-border);
+}
+.consumer-demo-records > p {
+  margin: 0 0 0.65rem;
+  color: var(--color-text-secondary);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+.consumer-demo-record-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.consumer-demo-record {
+  border: 1px solid var(--color-border);
+  border-radius: 0.35rem;
+  background: var(--color-surface);
+  color: var(--color-text);
+  cursor: pointer;
+  font: inherit;
+  font-size: 0.75rem;
+  line-height: 1.35;
+  padding: 0.45rem 0.6rem;
+  text-align: left;
+}
+.consumer-demo-record:hover:not(:disabled) {
+  border-color: var(--color-primary);
+  background: #142a38;
+}
+.consumer-demo-record:disabled {
+  cursor: wait;
+  opacity: 0.6;
+}
 .consumer-record-status {
   padding: 0.35rem 0.65rem;
   border-radius: 999px;
@@ -2166,6 +2207,15 @@ td small {
   font-size: 0.7rem;
   font-weight: 700;
   white-space: nowrap;
+}
+.consumer-record-status.is-unconfirmed {
+  background: #eaf0f5;
+  color: #475569;
+}
+.consumer-record-source {
+  margin: 0.65rem 0 0;
+  color: var(--color-text-secondary);
+  font-size: 0.8rem;
 }
 .consumer-record-grid {
   display: grid;

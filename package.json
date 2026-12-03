@@ -11,7 +11,8 @@
     "dev:web": "npm run dev --workspace @ananta/web",
     "build": "npm run build --workspace @ananta/api && npm run build --workspace @ananta/web",
     "db:generate": "npm run db:generate --workspace @ananta/api",
-    "db:migrate": "npm run db:migrate --workspace @ananta/api"
+    "db:migrate": "npm run db:migrate --workspace @ananta/api",
+    "db:seed": "npm run db:seed --workspace @ananta/api"
   },
   "devDependencies": {
     "concurrently": "^9.1.0"
