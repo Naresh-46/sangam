@@ -13,18 +13,23 @@ type LoginResponse = {
 };
 
 export default function LoginPage() {
+  const googleAuthEnabled = process.env.NEXT_PUBLIC_GOOGLE_AUTH_ENABLED === "true";
   const router = useRouter();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
+  const [hydrated, setHydrated] = useState(false);
   const [error, setError] = useState("");
   const [expired, setExpired] = useState(false);
   const [googleError, setGoogleError] = useState(false);
+  const [googleDisabled, setGoogleDisabled] = useState(false);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     setExpired(params.get("expired") === "1");
     setGoogleError(params.get("error") === "google");
+    setGoogleDisabled(params.get("google") === "disabled");
+    setHydrated(true);
   }, []);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -58,7 +63,7 @@ export default function LoginPage() {
       const role = data.user?.role;
 
       if (role === "REGULATOR") {
-        router.replace("/admin");
+        router.replace("/admin/dashboard");
       } else if (role === "ORGANIZATION") {
         router.replace("/workspace");
       } else {
@@ -81,8 +86,8 @@ export default function LoginPage() {
           <div className="eyebrow">AUTHORIZED ACCESS</div>
           <h1 className="page-title">Sign in to your workspace</h1>
           <p className="muted">
-            Regulator and approved organization accounts can use email and password.
-            Consumers can sign in with Google.
+            Regulator and approved organization accounts can sign in with email and password.
+            Public batch verification does not require an account.
           </p>
 
           {expired && (
@@ -91,7 +96,8 @@ export default function LoginPage() {
             </p>
           )}
 
-          <form className="stack-form" onSubmit={handleSubmit}>
+          <form className="stack-form" onSubmit={handleSubmit} aria-busy={!hydrated || busy}>
+            <fieldset className="login-fields" disabled={!hydrated || busy}>
             <label htmlFor="email">
               Email
               <input
@@ -124,10 +130,11 @@ export default function LoginPage() {
               </p>
             )}
 
-            <button className="primary" type="submit" disabled={busy}>
+            <button className="primary" type="submit">
               {busy ? "Signing in…" : "Sign in"}
               {!busy && <span>→</span>}
             </button>
+            </fieldset>
           </form>
 
           {googleError && (
@@ -135,11 +142,21 @@ export default function LoginPage() {
               Google sign-in could not be completed. Please try again.
             </p>
           )}
-          <div className="login-google">
-            <div className="login-divider"><span>or</span></div>
-            <GoogleSignInButton />
-            <p className="muted">Consumers can sign in to save lookups. Batch verification remains public.</p>
-          </div>
+          {googleDisabled && (
+            <p className="message" role="status">
+              Google sign-in is temporarily suspended. Use email and password for an authorized account; public batch verification remains available.
+            </p>
+          )}
+          {googleAuthEnabled && (
+            <div className="login-google">
+              <div className="login-divider"><span>or</span></div>
+              <GoogleSignInButton />
+              <p className="muted">Consumers can sign in to save lookups. Batch verification remains public.</p>
+            </div>
+          )}
+          {!googleAuthEnabled && !googleDisabled && (
+            <p className="muted" role="status">Google sign-in is temporarily suspended. Public batch verification remains available.</p>
+          )}
 
           <p className="help-note">
             Need an organization account? Contact your regulator administrator.

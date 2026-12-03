@@ -35,6 +35,11 @@ type ActiveRecall = {
   acknowledgedAt: string | null;
 };
 type OrganizationSubRole = "ORG_ADMIN" | "OPERATOR" | "VIEWER";
+type TransactionResult = {
+  transactionId?: string;
+  status: "Pending" | "Submitted" | "Committed" | "Failed" | "Synchronization pending";
+  blockNumber?: string;
+};
 type TeamMember = {
   id: string;
   name: string | null;
@@ -53,6 +58,67 @@ type Me = {
     kind: string;
     approved: boolean;
   } | null;
+};
+
+type OrganizationDashboardCopy = {
+  eyebrow: string;
+  title: string;
+  summary: string;
+  inventoryLabel: string;
+  inventoryDetail: string;
+  incomingLabel: string;
+  operationTitle: string;
+  operationSummary: string;
+  navigation: { href: string; label: string }[];
+};
+
+const organizationDashboardCopy: Record<string, OrganizationDashboardCopy> = {
+  MANUFACTURER: {
+    eyebrow: "MANUFACTURER · TRACEABILITY",
+    title: "Batch release desk",
+    summary: "Create the official registry record for each production lot and follow its documented custody.",
+    inventoryLabel: "REGISTERED LOTS",
+    inventoryDetail: "batches recorded in SANGAM",
+    incomingLabel: "INCOMING OFFERS",
+    operationTitle: "Record a production lot",
+    operationSummary: "Add a batch to the traceability ledger. Registration records batch details; it is not a quality inspection.",
+    navigation: [
+      { href: "#register-batch", label: "Register a batch" },
+      { href: "#inventory", label: "Production inventory" },
+      { href: "#incoming-transfers", label: "Delivery inbox" },
+      { href: "#active-recalls", label: "Recall alerts" },
+    ],
+  },
+  DISTRIBUTOR: {
+    eyebrow: "DISTRIBUTION · CUSTODY",
+    title: "Inbound & inventory",
+    summary: "Review delivery offers, keep visibility of batches currently in your custody, and hand off to approved partners.",
+    inventoryLabel: "WAREHOUSE CUSTODY",
+    inventoryDetail: "batches recorded under your organization",
+    incomingLabel: "INBOUND OFFERS",
+    operationTitle: "Receiving desk",
+    operationSummary: "Confirm or reject recorded delivery offers. Custody changes only after an acceptance is committed.",
+    navigation: [
+      { href: "#incoming-transfers", label: "Review deliveries" },
+      { href: "#inventory", label: "Distribution stock" },
+      { href: "#active-recalls", label: "Recall alerts" },
+    ],
+  },
+  PHARMACY: {
+    eyebrow: "PHARMACY · RECEIVING & SAFETY",
+    title: "Stock & safety desk",
+    summary: "Review batches in pharmacy custody, confirm deliveries, and act on recorded recall notices.",
+    inventoryLabel: "RECORDED STOCK",
+    inventoryDetail: "batches recorded under your custody",
+    incomingLabel: "DELIVERIES TO RECEIVE",
+    operationTitle: "Safety and receiving",
+    operationSummary: "Check a batch record and its recall state before handling a delivery. Registry records do not inspect medicine packs.",
+    navigation: [
+      { href: "#incoming-transfers", label: "Receive deliveries" },
+      { href: "#inventory", label: "Pharmacy stock" },
+      { href: "#active-recalls", label: "Recall alerts" },
+    ],
+  },
 };
 
 function printBatchLabel(batchId: string) {
@@ -129,6 +195,43 @@ export default function OrganizationWorkspace() {
       .toLowerCase()
       .includes(inventoryQuery.toLowerCase()),
   );
+  const dashboardCopy = organizationDashboardCopy[me?.organization?.kind ?? ""] ?? {
+    eyebrow: "SUPPLY CHAIN OPERATIONS",
+    title: "Organization dashboard",
+    summary: "Review your organization's recorded inventory and supply-chain actions.",
+    inventoryLabel: "BATCHES IN CUSTODY",
+    inventoryDetail: "current inventory",
+    incomingLabel: "INCOMING TRANSFERS",
+    operationTitle: "Supply-chain activity",
+    operationSummary: "Review deliveries, current inventory, and active safety alerts.",
+    navigation: [
+      { href: "#incoming-transfers", label: "Transfers" },
+      { href: "#inventory", label: "Inventory" },
+      { href: "#active-recalls", label: "Recall alerts" },
+    ],
+  } satisfies OrganizationDashboardCopy;
+  const dashboardStats = (() => {
+    const kind = me?.organization?.kind;
+    if (kind === "MANUFACTURER") {
+      return [
+        { label: "BATCHES ON LEDGER", value: batches.length, detail: "registered production lots" },
+        { label: "PENDING CUSTODY", value: batches.reduce((total, batch) => total + batch.pendingTransfers, 0), detail: "transfers awaiting confirmation" },
+        { label: "RECALL NOTICES", value: activeRecalls.length, detail: "requiring review" },
+      ];
+    }
+    if (kind === "DISTRIBUTOR") {
+      return [
+        { label: "DISTRIBUTION STOCK", value: batches.length, detail: "batches in your custody" },
+        { label: "INCOMING OFFERS", value: incoming.length, detail: "deliveries to review" },
+        { label: "RECALL NOTICES", value: activeRecalls.length, detail: "requiring review" },
+      ];
+    }
+    return [
+      { label: "PHARMACY STOCK", value: batches.length, detail: "batches in your custody" },
+      { label: "DELIVERIES TO RECEIVE", value: incoming.length, detail: "awaiting your confirmation" },
+      { label: "SAFETY NOTICES", value: activeRecalls.length, detail: "requiring review" },
+    ];
+  })();
   const load = async () => {
     const who = await fetch("/api/session/me", { cache: "no-store" }).then(
       async (r) => {
@@ -246,12 +349,12 @@ export default function OrganizationWorkspace() {
           ? { documentSha256: data.get("documentSha256") }
           : {}),
       };
-      const created = await api<{ id: string }>("/batches", {
+      const created = await api<{ id: string; transaction?: TransactionResult }>("/batches", {
         method: "POST",
         body: JSON.stringify(payload),
       });
       element.reset();
-      setNotice(`Batch registered. Its QR identifier is ${created.id}.`);
+      setNotice(`Batch registered. QR identifier: ${created.id}.${created.transaction?.transactionId ? ` Fabric transaction: ${created.transaction.transactionId}. Status: ${created.transaction.status}.` : ""}`);
       await load();
     });
   };
@@ -262,14 +365,14 @@ export default function OrganizationWorkspace() {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
     await action(async () => {
-      await api(`/batches/${batch.id}/offer`, {
+      const offered = await api<{ transaction?: TransactionResult }>(`/batches/${batch.id}/offer`, {
         method: "POST",
         body: JSON.stringify({
           recipientOrganizationId: form.get("recipient"),
         }),
       });
       setNotice(
-        `Transfer offered for batch ${batch.batchNumber}. It remains in your custody until accepted.`,
+        `Transfer offered for batch ${batch.batchNumber}. It remains in your custody until accepted.${offered.transaction?.transactionId ? ` Fabric transaction: ${offered.transaction.transactionId}. Status: ${offered.transaction.status}.` : ""}`,
       );
       setTransferBatch(null);
       await load();
@@ -277,16 +380,16 @@ export default function OrganizationWorkspace() {
   };
   const acceptTransfer = async (transfer: Incoming) =>
     action(async () => {
-      await api(`/batches/${transfer.batchId}/accept`, { method: "POST" });
+      const confirmed = await api<{ transaction?: TransactionResult }>(`/batches/${transfer.batchId}/accept`, { method: "POST" });
       setIncoming((current) => current.filter((item) => item.id !== transfer.id));
-      setNotice("Transfer confirmed and custody updated.");
+      setNotice(`Transfer confirmed and custody updated.${confirmed.transaction?.transactionId ? ` Fabric transaction: ${confirmed.transaction.transactionId}. Status: ${confirmed.transaction.status}.` : ""}`);
       await load();
     });
   const rejectTransfer = async (transfer: Incoming) =>
     action(async () => {
-      await api(`/batches/${transfer.batchId}/reject`, { method: "POST" });
+      const rejected = await api<{ transaction?: TransactionResult }>(`/batches/${transfer.batchId}/reject`, { method: "POST" });
       setIncoming((current) => current.filter((item) => item.id !== transfer.id));
-      setNotice("Transfer rejected.");
+      setNotice(`Transfer rejected.${rejected.transaction?.transactionId ? ` Fabric transaction: ${rejected.transaction.transactionId}. Status: ${rejected.transaction.status}.` : ""}`);
       await load();
     });
   const acknowledgeRecall = async (recall: ActiveRecall) => {
@@ -295,6 +398,7 @@ export default function OrganizationWorkspace() {
       const updated = await api<{
         status: "ACKNOWLEDGED";
         acknowledgedAt: string;
+        transaction?: TransactionResult;
       }>(`/recalls/${recall.id}/acknowledge`, { method: "POST" });
       setActiveRecalls((current) =>
         current.map((item) =>
@@ -307,7 +411,7 @@ export default function OrganizationWorkspace() {
             : item,
         ),
       );
-      setNotice(`Recall acknowledged for batch ${recall.batchNumber}.`);
+      setNotice(`Recall acknowledged for batch ${recall.batchNumber}.${updated.transaction?.transactionId ? ` Fabric transaction: ${updated.transaction.transactionId}. Status: ${updated.transaction.status}.` : ""}`);
     });
     setAcknowledgingRecallId(null);
   };
@@ -330,20 +434,19 @@ export default function OrganizationWorkspace() {
   };
 
   return (
-    <div className="shell">
+    <div className={`shell organization-shell organization-shell-${me?.organization?.kind.toLowerCase() ?? "loading"}`}>
       <SiteHeader area="organization" />
-      <main className="dashboard-main">
+      <main className="dashboard-main organization-workspace" data-organization-kind={me?.organization?.kind.toLowerCase()}>
         <div className="dashboard-heading">
           <div>
-            <div className="eyebrow">SUPPLY CHAIN WORKSPACE</div>
-            <h1 className="page-title">
-              {me?.organization?.name || "Your organization"}
-            </h1>
+            <div className="eyebrow">{dashboardCopy.eyebrow}</div>
+            <h1 className="page-title">{dashboardCopy.title}</h1>
             <p className="muted">
-              {me?.organization?.kind?.toLowerCase()} account · {me?.email}
+              {me?.organization?.name || "Your organization"}
             </p>
           </div>
           <div className="workspace-heading-actions">
+            {me?.organization?.approved && <span className="badge approved">Approved organization</span>}
             {me?.subRole === "VIEWER" && <span className="badge read-only-badge">Read-only access</span>}
             <button className="secondary" onClick={() => action(load)}>↻ Refresh</button>
           </div>
@@ -365,72 +468,113 @@ export default function OrganizationWorkspace() {
           </div>
         ) : (
           <>
-            {me.subRole === "ORG_ADMIN" && (
-              <>
-              <section className="panel team-panel">
-                <div className="eyebrow">ORGANIZATION PROFILE</div>
-                <h2>Organization details</h2>
-                <p className="muted">Update your organization name. License and organization type remain regulator-managed.</p>
-                <form className="organization-profile-form" onSubmit={(event) => void updateOrganizationProfile(event)}>
-                  <label>
-                    Organization name
-                    <input name="organizationName" defaultValue={me.organization.name} required minLength={2} maxLength={160} />
-                  </label>
-                  <button className="secondary">Save profile</button>
-                </form>
-              </section>
-              <section className="panel team-panel">
-                <div className="panel-heading">
-                  <div><div className="eyebrow">ORGANIZATION ACCESS</div><h2>Team</h2></div>
-                  <div className="row-actions">
-                    <span className="count-pill">{team.length} members</span>
-                    <button className="primary" type="button" onClick={() => { setCreatedTemporaryPassword(""); setTeamModalOpen(true); }}>Add member</button>
-                  </div>
+            <section className={`panel organization-dashboard-intro organization-dashboard-${me.organization.kind.toLowerCase()}`}>
+              <div>
+                <div className="organization-identity-line">
+                  <span className="organization-role-mark" aria-hidden="true">
+                    {me.organization.kind === "MANUFACTURER" ? "M" : me.organization.kind === "DISTRIBUTOR" ? "D" : "P"}
+                  </span>
+                  <span>{me.organization.name}</span>
+                  <span className="organization-role-separator" aria-hidden="true">/</span>
+                  <span>{me.subRole.replace("_", " ").toLowerCase()}</span>
                 </div>
-                {team.length ? (
-                  <div className="team-list">
-                    {team.map((member) => (
-                      <div className="team-member-row" key={member.id}>
-                        <div className="team-member-identity">
-                          <b>{member.name || member.email}</b>
-                          <small>{member.email}{!member.active ? " · inactive" : ""}</small>
-                        </div>
-                        <div className="team-member-actions">
-                          <label className="team-role-select">
-                            <span className="sr-only">Role for {member.name || member.email}</span>
-                            <select
-                              value={member.subRole}
-                              onChange={(event) => {
-                                const nextRole = event.target.value;
-                                if (nextRole === "ORG_ADMIN" || nextRole === "OPERATOR" || nextRole === "VIEWER") {
-                                  void changeTeamRole(member, nextRole);
-                                }
-                              }}
-                              aria-label={`Role for ${member.name || member.email}`}
-                            >
-                              <option value="ORG_ADMIN">Org Admin</option>
-                              <option value="OPERATOR">Operator</option>
-                              <option value="VIEWER">Viewer</option>
-                            </select>
-                          </label>
-                          {member.id === me.id
-                            ? <span className="badge approved">You</span>
-                            : <button className="danger-button" type="button" onClick={() => removeTeamMember(member)}>Remove</button>}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                ) : <p className="empty">No team members found.</p>}
-                {createdTemporaryPassword && (
-                  <div className="message success team-password-message" role="status">
-                    Temporary password for the new member: <code>{createdTemporaryPassword}</code>
-                    <small>Copy and share it securely. Password changes are not currently available.</small>
-                  </div>
-                )}
-              </section>
-              </>
+                <h2>{dashboardCopy.operationTitle}</h2>
+                <p className="muted">{dashboardCopy.summary}</p>
+                <p className="organization-operation-summary">{dashboardCopy.operationSummary}</p>
+              </div>
+              <div className="organization-dashboard-sidecar">
+                <div className="organization-dashboard-focus">
+                  <span>{me.organization.kind === "MANUFACTURER" ? "PRODUCTION LEDGER" : me.organization.kind === "DISTRIBUTOR" ? "RECEIVING DESK" : "SAFETY WATCH"}</span>
+                  <strong>{me.organization.kind === "MANUFACTURER" ? batches.length : me.organization.kind === "DISTRIBUTOR" ? incoming.length : activeRecalls.length}</strong>
+                  <small>{me.organization.kind === "MANUFACTURER" ? "batches recorded" : me.organization.kind === "DISTRIBUTOR" ? "deliveries awaiting review" : "active recall notices"}</small>
+                </div>
+                <nav className="organization-dashboard-nav" aria-label={`${me.organization.kind.toLowerCase()} dashboard sections`}>
+                  {dashboardCopy.navigation.map((item) => (
+                    <a key={item.href} href={item.href}>{item.label}<span aria-hidden="true">→</span></a>
+                  ))}
+                </nav>
+              </div>
+            </section>
+            {me.organization.kind === "PHARMACY" && activeRecalls.length > 0 && (
+              <a className="organization-priority-alert" href="#active-recalls">
+                <span className="organization-priority-icon" aria-hidden="true">!</span>
+                <span><strong>{activeRecalls.length} active recall {activeRecalls.length === 1 ? "notice" : "notices"}</strong><small>Review the affected batches and acknowledge actions for your organization.</small></span>
+                <span aria-hidden="true">View recalls →</span>
+              </a>
             )}
-            <section className="panel incoming-panel">
+            {me.subRole === "ORG_ADMIN" && (
+              <details className="organization-admin-tools">
+                <summary>
+                  <span><strong>Organization settings</strong><small>Manage profile, team access, and roles</small></span>
+                  <span className="organization-settings-toggle">Manage →</span>
+                </summary>
+                <div className="organization-admin-tools-content">
+                  <section className="panel team-panel">
+                    <div className="eyebrow">ORGANIZATION PROFILE</div>
+                    <h2>Organization details</h2>
+                    <p className="muted">Update your organization name. License and organization type remain regulator-managed.</p>
+                    <form className="organization-profile-form" onSubmit={(event) => void updateOrganizationProfile(event)}>
+                      <label>
+                        Organization name
+                        <input name="organizationName" defaultValue={me.organization.name} required minLength={2} maxLength={160} />
+                      </label>
+                      <button className="secondary">Save profile</button>
+                    </form>
+                  </section>
+                  <section className="panel team-panel">
+                    <div className="panel-heading">
+                      <div><div className="eyebrow">ORGANIZATION ACCESS</div><h2>Team</h2></div>
+                      <div className="row-actions">
+                        <span className="count-pill">{team.length} members</span>
+                        <button className="primary" type="button" onClick={() => { setCreatedTemporaryPassword(""); setTeamModalOpen(true); }}>Add member</button>
+                      </div>
+                    </div>
+                    {team.length ? (
+                      <div className="team-list">
+                        {team.map((member) => (
+                          <div className="team-member-row" key={member.id}>
+                            <div className="team-member-identity">
+                              <b>{member.name || member.email}</b>
+                              <small>{member.email}{!member.active ? " · inactive" : ""}</small>
+                            </div>
+                            <div className="team-member-actions">
+                              <label className="team-role-select">
+                                <span className="sr-only">Role for {member.name || member.email}</span>
+                                <select
+                                  value={member.subRole}
+                                  onChange={(event) => {
+                                    const nextRole = event.target.value;
+                                    if (nextRole === "ORG_ADMIN" || nextRole === "OPERATOR" || nextRole === "VIEWER") {
+                                      void changeTeamRole(member, nextRole);
+                                    }
+                                  }}
+                                  aria-label={`Role for ${member.name || member.email}`}
+                                >
+                                  <option value="ORG_ADMIN">Org Admin</option>
+                                  <option value="OPERATOR">Operator</option>
+                                  <option value="VIEWER">Viewer</option>
+                                </select>
+                              </label>
+                              {member.id === me.id
+                                ? <span className="badge approved">You</span>
+                                : <button className="danger-button" type="button" onClick={() => removeTeamMember(member)}>Remove</button>}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    ) : <p className="empty">No team members found.</p>}
+                    {createdTemporaryPassword && (
+                      <div className="message success team-password-message" role="status">
+                        Temporary password for the new member: <code>{createdTemporaryPassword}</code>
+                        <small>Copy and share it securely. Password changes are not currently available.</small>
+                      </div>
+                    )}
+                  </section>
+                </div>
+              </details>
+            )}
+            <div className={`organization-dashboard-layout role-layout-${me.organization.kind.toLowerCase()}`}>
+            <section className="panel incoming-panel organization-incoming-panel" id="incoming-transfers">
               <div className="panel-heading">
                 <div>
                   <div className="eyebrow">CUSTODY INBOX</div>
@@ -462,7 +606,7 @@ export default function OrganizationWorkspace() {
                 <p className="empty">No incoming transfers are awaiting your response.</p>
               )}
             </section>
-            <section className="panel active-recalls-panel">
+            <section className="panel active-recalls-panel organization-recalls-panel" id="active-recalls">
               <div className="panel-heading">
                 <div>
                   <div className="eyebrow">BATCH SAFETY</div>
@@ -510,28 +654,18 @@ export default function OrganizationWorkspace() {
                 <p className="empty">No active recalls affect your organization.</p>
               )}
             </section>
-            <div className="stat-row">
-              <div className="stat-card">
-                <small>HELD BATCHES</small>
-                <b>{batches.length}</b>
-                <span>current inventory</span>
-              </div>
-              <div className="stat-card">
-                <small>INCOMING TRANSFERS</small>
-                <b>{incoming.length}</b>
-                <span>awaiting acceptance</span>
-              </div>
-              <div className="stat-card">
-                <small>ORGANIZATION TYPE</small>
-                <b className="kind-value">
-                  {me.organization.kind.toLowerCase()}
-                </b>
-                <span>role-scoped access</span>
-              </div>
+            <div className="stat-row organization-stat-row">
+              {dashboardStats.map((stat) => (
+                <div className="stat-card" key={stat.label}>
+                  <small>{stat.label}</small>
+                  <b>{stat.value}</b>
+                  <span>{stat.detail}</span>
+                </div>
+              ))}
             </div>
-            <section className="dashboard-grid">
+            <section className="dashboard-grid organization-action-panel">
               {me.organization.kind === "MANUFACTURER" && me.subRole !== "VIEWER" ? (
-                <div className="panel">
+                <div className="panel" id="register-batch">
                   <div className="eyebrow">MANUFACTURER ACTION</div>
                   <h2>Register a batch</h2>
                   <p className="muted">
@@ -591,22 +725,24 @@ export default function OrganizationWorkspace() {
                   </form>
                 </div>
               ) : (
-                <div className="panel role-note">
+                <div className="panel role-note" id="register-batch">
                   <div className="eyebrow">YOUR ROLE</div>
                   <h2>
                     {me.subRole === "VIEWER" ? "Read-only access" : me.organization.kind === "PHARMACY"
                       ? "Pharmacy stock"
-                      : "Distribution stock"}
+                      : me.organization.kind === "DISTRIBUTOR" ? "Distribution stock" : "Supply-chain stock"}
                   </h2>
                   <p>
                     {me.subRole === "VIEWER"
                       ? "You can view your organization’s inventory, custody history, incoming transfers, and active recalls. Organization actions are disabled."
-                      : "Your organization can accept recorded deliveries, review its current inventory, and offer custody to another approved organization."}
+                      : me.organization.kind === "PHARMACY"
+                        ? "Review pharmacy stock, receive recorded deliveries, and acknowledge recalls that affect your organization."
+                        : "Review distribution stock, accept recorded deliveries, and offer custody to another approved organization."}
                   </p>
                 </div>
               )}
             </section>
-            <section className="panel inventory-panel">
+            <section className="panel inventory-panel organization-inventory-panel" id="inventory">
               <div className="panel-heading">
                 <div>
                   <div className="eyebrow">CURRENT CUSTODY</div>
@@ -630,7 +766,7 @@ export default function OrganizationWorkspace() {
                         <th>Expiry</th>
                         <th>Quantity</th>
                         <th>Status</th>
-                        <th>Custody</th>
+                        <th>History</th>
                         <th>QR label</th>
                         <th>Custody</th>
                         <th>Transfer</th>
@@ -696,6 +832,7 @@ export default function OrganizationWorkspace() {
                 </p>
               )}
             </section>
+            </div>
           </>
         )}
       </main>

@@ -6,6 +6,9 @@ const verifierCookie = "ananta_google_verifier";
 const cookiePath = "/api/session/google";
 
 export async function GET(request: Request) {
+  if (process.env.NEXT_PUBLIC_GOOGLE_AUTH_ENABLED !== "true") {
+    return NextResponse.redirect(new URL("/login?google=disabled", request.url));
+  }
   const clientId = process.env.GOOGLE_CLIENT_ID;
   const redirectUri = process.env.GOOGLE_REDIRECT_URI;
   if (!clientId || !redirectUri) {

@@ -58,12 +58,12 @@ export default function BatchesPage() {
     setError("");
     try {
       const form = new FormData(element);
-      await api("/recalls", { method: "POST", body: JSON.stringify({
+      const recalled = await api<{ transaction?: { transactionId?: string; status: string } }>("/recalls", { method: "POST", body: JSON.stringify({
         batchId: batch.id,
         reason: form.get("reason"),
         severity: form.get("severity"),
       }) });
-      setNotice(`Batch ${batch.batchNumber} recalled.`);
+      setNotice(`Batch ${batch.batchNumber} recalled.${recalled.transaction?.transactionId ? ` Fabric transaction: ${recalled.transaction.transactionId}. Status: ${recalled.transaction.status}.` : ""}`);
       await reload();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not initiate recall.");

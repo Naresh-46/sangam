@@ -15,6 +15,9 @@ function loginError(request: NextRequest) {
 }
 
 export async function GET(request: NextRequest) {
+  if (process.env.NEXT_PUBLIC_GOOGLE_AUTH_ENABLED !== "true") {
+    return clearOAuthCookies(NextResponse.redirect(new URL("/login?google=disabled", request.url)));
+  }
   const code = request.nextUrl.searchParams.get("code");
   const returnedState = request.nextUrl.searchParams.get("state");
   const expectedState = request.cookies.get(stateCookie)?.value;
@@ -54,7 +57,7 @@ export async function GET(request: NextRequest) {
     const destination = session.user.role === "ORGANIZATION"
       ? "/workspace"
       : session.user.role === "REGULATOR"
-        ? "/admin"
+        ? "/admin/dashboard"
         : "/consumer";
     const response = clearOAuthCookies(NextResponse.redirect(new URL(destination, request.url)));
     response.cookies.set("ananta_session", session.token, {

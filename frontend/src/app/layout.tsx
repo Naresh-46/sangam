@@ -2,11 +2,13 @@ import type { Metadata } from "next";
 import "./design-tokens.css";
 import "./styles.css";
 import "./roles.css";
+import "./presentation-theme.css";
+import "./healthcare-public.css";
 
 export const metadata: Metadata = {
-  title: "SANGAM | Medicine Supply Chain Verification",
+  title: "ANATA | Medicine Verification & Regulatory Information",
   description:
-    "Check the registered custody history and recall status of a medicine batch.",
+    "Verify medicine identifiers and batch QR codes, inspect manufacturing details, and read evidence-based medicine and Indian regulatory information.",
 };
 
 export default function RootLayout({
@@ -18,7 +20,7 @@ export default function RootLayout({
         <link rel="preconnect" href="https://fonts.googleapis.com" />
         <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
         <link
-          href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap"
+          href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap"
           rel="stylesheet"
         />
       </head>

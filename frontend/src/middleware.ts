@@ -22,7 +22,7 @@ export async function middleware(request: NextRequest) {
     const expectedRole = isAdmin ? 'REGULATOR' : isWorkspace ? 'ORGANIZATION' : 'CONSUMER';
     if (role !== expectedRole) {
       const destination = new URL(
-        role === 'REGULATOR' ? '/admin' : role === 'ORGANIZATION' ? '/workspace' : role === 'CONSUMER' ? '/consumer' : '/login',
+        role === 'REGULATOR' ? '/admin/dashboard' : role === 'ORGANIZATION' ? '/workspace' : role === 'CONSUMER' ? '/consumer' : '/login',
         request.url,
       );
       if (!role) destination.searchParams.set('next', `${pathname}${search}`);

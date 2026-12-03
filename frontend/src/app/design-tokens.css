@@ -1,17 +1,23 @@
 :root {
-  --color-primary: #0d7377;
-  --color-primary-light: #14a085;
-  --color-bg: #f8fafb;
-  --color-surface: #ffffff;
-  --color-text: #1a2b3c;
-  --color-text-secondary: #5a6b7c;
-  --color-success: #22c55e;
-  --color-warning: #f59e0b;
-  --color-danger: #ef4444;
-  --color-border: #e2e8f0;
-  --color-sidebar: #0f172a;
+  color-scheme: dark;
+  --color-primary: #5fffe1;
+  --color-primary-light: #9aff72;
+  --color-bg: #07121d;
+  --color-surface: #0e1d2a;
+  --color-text: #edf8ff;
+  --color-text-secondary: #a4b7c5;
+  --color-success: #a2fa79;
+  --color-warning: #ffd166;
+  --color-danger: #ff7185;
+  --color-border: #20394a;
+  --color-sidebar: #08131f;
+  --color-accent-blue: #79dfff;
+  --color-accent-lime: #d7ff70;
+  --color-glow: rgb(95 255 225 / 18%);
   --radius: 12px;
-  --shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
-  --shadow-hover: 0 4px 12px rgba(0, 0, 0, 0.12);
-  --font: "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
+  --shadow: 0 14px 40px rgb(0 0 0 / 22%);
+  --shadow-hover: 0 18px 48px rgb(0 0 0 / 34%);
+  --font: "IBM Plex Sans", "Segoe UI", sans-serif;
+  --font-display: "Space Grotesk", "IBM Plex Sans", sans-serif;
+  --font-mono: "IBM Plex Mono", monospace;
 }

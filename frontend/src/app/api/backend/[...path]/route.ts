@@ -15,11 +15,12 @@ async function forward(request: NextRequest, context: Context) {
     );
   }
   const { path } = await context.params;
-  if (path[0] === "auth")
+  if (path[0] === "auth") {
     return NextResponse.json(
       { error: "Use the session endpoints for authentication." },
       { status: 404 },
     );
+  }
   const token = (await cookies()).get("ananta_session")?.value;
   const upstream = new URL(
     `${apiUrl}/${path.map(encodeURIComponent).join("/")}`,
@@ -62,3 +63,5 @@ async function forward(request: NextRequest, context: Context) {
 
 export const GET = forward;
 export const POST = forward;
+export const PATCH = forward;
+export const DELETE = forward;
