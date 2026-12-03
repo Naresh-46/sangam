@@ -42,8 +42,11 @@ export default function DrugRegulationsPage() {
     if (!q) return true;
     return (
       r.name.toLowerCase().includes(q) ||
+      r.authority.toLowerCase().includes(q) ||
       r.summary.toLowerCase().includes(q) ||
-      r.whyItMatters.toLowerCase().includes(q)
+      r.whyItMatters.toLowerCase().includes(q) ||
+      r.officialReferenceLabel.toLowerCase().includes(q) ||
+      r.officialReferenceUrl.toLowerCase().includes(q)
     );
   }) ?? [];
 
@@ -69,13 +72,25 @@ export default function DrugRegulationsPage() {
 
         {data && (
           <div className="hc-alert hc-alert-warn" style={{ marginTop: 0, marginBottom: "1.25rem" }}>
-            <strong>Educational Notice:</strong> {data.disclaimer}
+            <strong>Educational Notice:</strong> {data.disclaimer} Wikipedia links are for background reading only; use the official references for current legal information.
           </div>
         )}
 
         {error && <div className="hc-alert hc-alert-error">{error}</div>}
 
         {!data && !error && <div className="hc-card">Loading Indian drug regulations...</div>}
+
+        {data && (
+          <p className="hc-card-desc" aria-live="polite">
+            Showing {filtered.length} of {data.regulations.length} regulation topics.
+          </p>
+        )}
+
+        {data && filtered.length === 0 && (
+          <div className="hc-card" role="status">
+            No regulation topics match “{filter.trim()}”. Try a term such as CDSCO, Schedule H, expiry, or recall.
+          </div>
+        )}
 
         <div style={{ display: "grid", gap: "1rem" }}>
           {filtered.map((reg) => (
@@ -90,14 +105,24 @@ export default function DrugRegulationsPage() {
               <div style={{ background: "#f8fafc", border: "1px solid #e2e8f0", borderRadius: "6px", padding: "0.75rem 0.9rem", fontSize: "0.89rem", color: "#0f2942", marginBottom: "0.75rem" }}>
                 <strong>Why it matters to consumers:</strong> {reg.whyItMatters}
               </div>
-              <a
-                href={reg.officialReferenceUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                style={{ color: "#0f766e", fontWeight: 600, fontSize: "0.88rem", textDecoration: "none" }}
-              >
-                {reg.officialReferenceLabel} ↗
-              </a>
+              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "0.9rem" }}>
+                <a
+                  href={reg.officialReferenceUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  style={{ color: "#0f766e", fontWeight: 600, fontSize: "0.88rem", textDecoration: "none" }}
+                >
+                  Official reference: {reg.officialReferenceLabel} ↗
+                </a>
+                <a
+                  href={`https://en.wikipedia.org/w/index.php?search=${encodeURIComponent(reg.name)}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  style={{ color: "#475569", fontWeight: 600, fontSize: "0.84rem", textDecoration: "none" }}
+                >
+                  Wikipedia background search ↗
+                </a>
+              </div>
             </article>
           ))}
         </div>

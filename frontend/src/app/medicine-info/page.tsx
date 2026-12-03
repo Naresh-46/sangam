@@ -93,6 +93,11 @@ export default function MedicineInformationPage() {
     void loadMedicineInfo(query);
   };
 
+  const wikipediaSource = info?.sources.find((source) => source.name === "Wikipedia");
+  const wikipediaSearchUrl = info
+    ? `https://en.wikipedia.org/w/index.php?search=${encodeURIComponent(info.title || info.query)}`
+    : null;
+
   return (
     <div className="hc-shell">
       <SiteHeader area="public" />
@@ -151,6 +156,15 @@ export default function MedicineInformationPage() {
                 <p className="hc-card-desc" style={{ marginBottom: 0 }}>
                   We do not generate unverified medical descriptions when external sources return no result. Please verify the spelling of the generic ingredient or consult the official portals listed below.
                 </p>
+                <a
+                  className="hc-btn-outline"
+                  style={{ marginTop: "0.85rem" }}
+                  href={`https://en.wikipedia.org/w/index.php?search=${encodeURIComponent(info.query)}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Search Wikipedia for this medicine ↗
+                </a>
               </div>
             ) : (
               <div style={{ display: "grid", gap: "1.25rem" }}>
@@ -159,6 +173,30 @@ export default function MedicineInformationPage() {
                     <h2 style={{ margin: 0, fontSize: "1.45rem" }}>{info.title}</h2>
                     <span className="hc-source-badge">
                       Educational reference: {info.sources.map((source) => source.name).join(", ")}
+                    </span>
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: "0.6rem", marginTop: "0.8rem" }}>
+                    {wikipediaSource ? (
+                      <a
+                        className="hc-btn-outline"
+                        href={wikipediaSource.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        Read Wikipedia article ↗
+                      </a>
+                    ) : wikipediaSearchUrl ? (
+                      <a
+                        className="hc-btn-outline"
+                        href={wikipediaSearchUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        Search Wikipedia for this medicine ↗
+                      </a>
+                    ) : null}
+                    <span className="hc-source-badge">
+                      Wikipedia is an educational reference, not clinical advice.
                     </span>
                   </div>
                   <h3 className="hc-card-title" style={{ marginTop: "1rem" }}>What is this medicine?</h3>
